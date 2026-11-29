@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <filter id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.10 0"/>
+    </filter>
+    <mask id="moon"><rect width="512" height="512" fill="#fff"/><circle cx="303.0" cy="222.8" r="127.2" fill="#000"/></mask>
+  </defs>
+  <rect width="512" height="512" rx="112.64" fill="#15130F"/>
+  <circle cx="239.4112" cy="264.2944" r="138.24" fill="#EEE7D8" mask="url(#moon)"/><circle cx="296.1" cy="229.7" r="27.6" fill="#E07A4F"/>
+  <rect width="512" height="512" rx="112.64" filter="url(#grain)"/>
+</svg>

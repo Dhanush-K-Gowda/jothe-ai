@@ -1,6 +1,11 @@
 <div align="center">
 
-# Jothe
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <img alt="jothe: an always-on assistant that remembers you" src="assets/banner-light.svg" width="100%">
+</picture>
+
+<br><br>
 
 **An always-on personal assistant built on Claude Code.**
 It lives on your machine, talks to you over Telegram, remembers what matters, and tidies its memory while you sleep.
