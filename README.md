@@ -253,7 +253,10 @@ rules                  ── data/agent-home/.claude/CLAUDE.md   how to keep me
 
 <br>
 
-Catches what wasn't saved during the day, and keeps memory small and current.
+Catches what wasn't saved during the day, and keeps memory small and current. The idea comes
+from Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory):
+like the brain consolidating experiences during sleep, the agent goes back over its logs
+offline to fix mistakes and write better notes.
 
 1. A system schedule queues `/dream` at 03:00 local (asleep? it runs once on wake). Jothe
    can see it but not cancel it.
@@ -352,6 +355,8 @@ memory folder, and read access to history. To give it more:
 
 ## Credits
 
-Inspired by the *Build Self-Improving Always-On Agents* talk and
-[neural-agent](https://github.com/avbiswas/neural-agent), whose dreaming skill and memory
-layout Jothe adapts.
+- Dreaming is inspired by Anthropic's
+  [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory).
+- The *Build Self-Improving Always-On Agents* talk, and
+  [neural-agent](https://github.com/avbiswas/neural-agent), whose dreaming skill and memory
+  layout Jothe adapts.
