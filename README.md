@@ -19,6 +19,7 @@ HOME=$PWD/data/agent-home claude -p "your prompt"
 | `enqueue.py` | Add a message to the inbox |
 | `worker.py` | Loop forever: claim pending events, run Claude, put the reply in the outbox |
 | `console.py` | The cli channel's sender: watch the outbox and print replies |
+| `telegram.py` | Telegram source + sender: bot messages in, outbox replies out |
 
 ## Inbox, worker, outbox
 
@@ -101,6 +102,51 @@ sqlite3 -box data/kova.db \
 sqlite3 -box data/kova.db \
   "select id, channel, status, batch_id, substr(text,1,40) text from outbox order by id desc limit 20"
 ```
+
+## Telegram
+
+`telegram.py` is both the telegram **source** (messages go into `events`) and the
+telegram **sender** (replies come from `outbox`), in one process:
+
+```
+Telegram ──getUpdates──▶ receiver thread ──▶ events (source='telegram')
+                                                 │ worker.py
+Telegram ◀──sendMessage── sender loop ◀── outbox (channel='telegram')
+```
+
+### Connect it
+
+1. **Create a bot**: in Telegram, open **@BotFather**, send `/newbot`, pick a name and a
+   username ending in `bot`. BotFather replies with a token like `123456:ABC-...`.
+2. **Save the token** (copy it first; this avoids line-wrap problems):
+   ```bash
+   printf 'export TELEGRAM_BOT_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" >> .envrc
+   ```
+3. **Find your chat id**: run `python3 telegram.py`, then send your bot any message.
+   The log prints `Ignored message from unauthorized chat 123456789 ...`.
+4. **Allow only you**:
+   ```bash
+   echo 'export TELEGRAM_ALLOWED_CHAT_ID=123456789' >> .envrc
+   ```
+5. **Run it** (restart telegram.py so it picks up the new values):
+   ```bash
+   python3 worker.py      # terminal 1
+   python3 telegram.py    # terminal 2
+   ```
+   Then message your bot. You'll see "typing...", then the reply threaded under your message.
+
+### Behaviour
+
+- Only `TELEGRAM_ALLOWED_CHAT_ID` is served. Anyone can find a bot by its username, and
+  Kova has tool access to your machine.
+- Long polling: `getUpdates` waits up to 25s for new messages, so replies are near-instant
+  without spamming the API. The last update id is saved in `data/telegram_offset`, so a
+  restart doesn't re-enqueue messages.
+- Telegram and cli messages share the global conversation and can batch or steer each other.
+  A run that answered both gets one outbox row per channel.
+- Replies are sent as plain text, split at Telegram's 4096-char limit.
+- Send errors: network or 5xx errors are retried; 4xx errors mark the outbox row `failed`.
+- Text only for now. `/start` gets a greeting.
 
 ## What `run_claude.py` does
 

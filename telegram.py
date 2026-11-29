@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""
+Kova Telegram bridge: the telegram source AND the telegram sender, in one process.
+
+    Telegram ──getUpdates──▶ receiver thread ──▶ events (source='telegram')
+                                                     │ worker.py
+    Telegram ◀──sendMessage── sender loop ◀── outbox (channel='telegram')
+
+- Receiver: long-polls getUpdates and enqueues text messages from YOUR chat only.
+- Sender: every second, sends pending telegram outbox rows (as a reply to your last
+  message in that run) and marks them sent. Shows "typing..." while Kova works.
+
+Setup (see README): put TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID in .envrc.
+
+Usage:
+    python3 telegram.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import db
+from kova_core import DATA_DIR, log
+
+SOURCE = "telegram"
+OFFSET_FILE = os.path.join(DATA_DIR, "telegram_offset")
+LONG_POLL_SECS = 25         # getUpdates waits up to this long for new messages
+SEND_POLL_SECS = 1          # how often the sender checks the outbox
+TYPING_EVERY_SECS = 4       # Telegram's "typing..." lasts ~5s, so refresh before it fades
+MAX_MESSAGE_CHARS = 4096    # Telegram's limit per message
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+ALLOWED_CHAT = os.environ.get("TELEGRAM_ALLOWED_CHAT_ID", "")
+
+
+class TelegramError(Exception):
+    def __init__(self, msg: str, permanent: bool):
+        super().__init__(msg)
+        self.permanent = permanent  # 4xx: retrying won't help
+
+
+def api(method: str, http_timeout: float = 30, **params) -> dict | list:
+    """
+    Call a Bot API method with a JSON body. Never logs the URL (it contains the token).
+    http_timeout is our socket timeout; `timeout` in params is Telegram's long-poll wait.
+    """
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/{method}",
+        data=json.dumps(params).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        try:
+            desc = json.loads(e.read()).get("description", "")
+        except Exception:
+            desc = ""
+        raise TelegramError(f"{method}: HTTP {e.code} {desc}", permanent=400 <= e.code < 500 and e.code != 429)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise TelegramError(f"{method}: {e}", permanent=False)
+    if not body.get("ok"):
+        raise TelegramError(f"{method}: {body.get('description')}", permanent=True)
+    return body["result"]
+
+
+# ---------- receiver ----------
+
+def load_offset() -> int:
+    try:
+        with open(OFFSET_FILE) as f:
+            return int(f.read().strip())
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def save_offset(offset: int) -> None:
+    with open(OFFSET_FILE, "w") as f:
+        f.write(str(offset))
+
+
+def handle_message(conn, msg: dict) -> None:
+    chat_id = str(msg["chat"]["id"])
+    who = msg.get("from", {}).get("username") or msg.get("from", {}).get("first_name", "?")
+
+    if chat_id != ALLOWED_CHAT:
+        # Anyone can find a bot by username - never let strangers drive the agent.
+        log(f"Ignored message from unauthorized chat {chat_id} ({who}). "
+            f"If this is you, set TELEGRAM_ALLOWED_CHAT_ID={chat_id} in .envrc and restart.")
+        return
+
+    text = msg.get("text")
+    if not text:
+        api("sendMessage", chat_id=chat_id, text="I can only read text messages for now.")
+        return
+    if text.strip() == "/start":
+        api("sendMessage", chat_id=chat_id, text="Kova is here. Send me anything.")
+        return
+
+    event_id = db.enqueue(conn, text, source=SOURCE,
+                          meta={"chat_id": chat_id, "message_id": msg["message_id"]})
+    log(f"Received from {who}: {text[:60]!r} -> event #{event_id}")
+
+
+def receiver(stop: threading.Event) -> None:
+    conn = db.connect()  # own connection: sqlite connections can't be shared across threads
+    offset = load_offset()
+    while not stop.is_set():
+        try:
+            # Long poll: Telegram holds the request open until a message arrives
+            # (or LONG_POLL_SECS pass), so this is near-instant without hammering the API.
+            updates = api("getUpdates", http_timeout=LONG_POLL_SECS + 10, offset=offset,
+                          timeout=LONG_POLL_SECS, allowed_updates=["message"])
+        except TelegramError as e:
+            log(f"Receive error: {e}")
+            if e.permanent and "Unauthorized" in str(e):
+                log("Bot token rejected. Check TELEGRAM_BOT_TOKEN.")
+                stop.set()
+                return
+            stop.wait(5)
+            continue
+
+        for upd in updates:
+            if "message" in upd:
+                try:
+                    handle_message(conn, upd["message"])
+                except Exception as e:
+                    log(f"Failed to handle update {upd['update_id']}: {e}")
+            # Confirm the update (Telegram won't resend it) only after it's in the DB.
+            offset = upd["update_id"] + 1
+            save_offset(offset)
+
+
+# ---------- sender ----------
+
+def split_text(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
+    """Split on paragraph/line boundaries where possible, hard-cut otherwise."""
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n\n", 0, limit)
+        if cut <= 0:
+            cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+def reply_target(conn, batch_id: str | None) -> tuple[str, int | None]:
+    """Reply to the last telegram message in the run; fall back to the allowed chat."""
+    if batch_id:
+        for e in reversed(db.events_for_batch(conn, batch_id)):
+            if e["source"] == SOURCE and e["meta"]:
+                meta = json.loads(e["meta"])
+                return meta["chat_id"], meta.get("message_id")
+    return ALLOWED_CHAT, None
+
+
+def send_reply(conn, row) -> None:
+    chat_id, reply_to = reply_target(conn, row["batch_id"])
+    for i, chunk in enumerate(split_text(row["text"])):
+        params = {"chat_id": chat_id, "text": chunk}
+        if reply_to and i == 0:
+            params["reply_parameters"] = {"message_id": reply_to,
+                                          "allow_sending_without_reply": True}
+        api("sendMessage", **params)
+
+
+def sender(stop: threading.Event) -> None:
+    conn = db.connect()
+    last_typing = 0.0
+    while not stop.is_set():
+        for row in db.pending_outbox(conn, SOURCE):
+            try:
+                send_reply(conn, row)
+                db.mark_sent(conn, row["id"])
+                log(f"Sent outbox #{row['id']} (run {row['batch_id']})")
+            except TelegramError as e:
+                if e.permanent:
+                    db.mark_outbox_failed(conn, row["id"], str(e))
+                    log(f"Outbox #{row['id']} failed: {e}")
+                else:
+                    log(f"Outbox #{row['id']} send error, will retry: {e}")
+                break  # keep order: don't send newer replies before this one
+
+        # "typing..." while the worker is busy with one of our messages.
+        if db.has_processing(conn, SOURCE) and time.monotonic() - last_typing > TYPING_EVERY_SECS:
+            try:
+                api("sendChatAction", chat_id=ALLOWED_CHAT, action="typing")
+            except TelegramError:
+                pass
+            last_typing = time.monotonic()
+
+        stop.wait(SEND_POLL_SECS)
+
+
+# ---------- main ----------
+
+def main() -> int:
+    if not TOKEN:
+        sys.exit("TELEGRAM_BOT_TOKEN is not set (add it to .envrc). See README: Telegram.")
+    if not ALLOWED_CHAT:
+        log("TELEGRAM_ALLOWED_CHAT_ID is not set: every message will be ignored. "
+            "Send your bot a message; its chat id will be printed here.")
+
+    me = api("getMe")
+    log(f"Connected as @{me['username']}")
+    db.connect()  # create tables / run migrations once up front
+
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    rx = threading.Thread(target=receiver, args=(stop,), daemon=True)
+    rx.start()
+    try:
+        sender(stop)  # sender runs in the main thread
+    except KeyboardInterrupt:
+        stop.set()
+    log("Telegram bridge stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -17,6 +17,7 @@ linked to its events by batch_id.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import uuid
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS events (
     session_id  TEXT,                             -- Claude session that handled it
     batch_id    TEXT,                             -- run id: events answered by the same run
     kind        TEXT    NOT NULL DEFAULT 'chat',  -- chat (merged/steered); later: timer, memory...
+    meta        TEXT,                             -- JSON, source-specific (telegram chat/message id)
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
     started_at  TEXT,
     finished_at TEXT
@@ -86,6 +88,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN batch_id TEXT")
     if "kind" not in cols:
         conn.execute("ALTER TABLE events ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
+    if "meta" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN meta TEXT")
     if "response" in cols:
         # Replies moved to the outbox. Copy old ones over (one per run) before dropping,
         # so no history is lost. They were already shown, so mark them 'sent'.
@@ -106,12 +110,19 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def enqueue(conn: sqlite3.Connection, message: str, source: str = "cli",
-            model: str | None = None) -> int:
+            model: str | None = None, meta: dict | None = None) -> int:
     cur = conn.execute(
-        "INSERT INTO events (source, message, model) VALUES (?, ?, ?)",
-        (source, message, model),
+        "INSERT INTO events (source, message, model, meta) VALUES (?, ?, ?, ?)",
+        (source, message, model, json.dumps(meta) if meta else None),
     )
     return cur.lastrowid
+
+
+def has_processing(conn: sqlite3.Connection, source: str) -> bool:
+    """Is Kova currently working on a message from this source? (for 'typing...')"""
+    return conn.execute(
+        "SELECT 1 FROM events WHERE status = 'processing' AND source = ? LIMIT 1", (source,)
+    ).fetchone() is not None
 
 
 def _claim(conn: sqlite3.Connection, where: str, params: tuple, batch_id: str) -> list[sqlite3.Row]:
@@ -224,6 +235,13 @@ def mark_sent(conn: sqlite3.Connection, outbox_id: int) -> None:
         "UPDATE outbox SET status = 'sent', sent_at = datetime('now'), error = NULL "
         "WHERE id = ? AND status = 'pending'",
         (outbox_id,),
+    )
+
+
+def mark_outbox_failed(conn: sqlite3.Connection, outbox_id: int, error: str) -> None:
+    conn.execute(
+        "UPDATE outbox SET status = 'failed', error = ? WHERE id = ? AND status = 'pending'",
+        (error, outbox_id),
     )
 
 
