@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 
 import db
+import dream
 from kova_core import DATA_DIR, log
 
 SOURCE = "telegram"
@@ -106,6 +107,10 @@ def handle_message(conn, msg: dict) -> None:
         return
     if text.strip() == "/start":
         api("sendMessage", chat_id=chat_id, text="Kova is here. Send me anything.")
+        return
+    if text.strip() == "/dream":
+        event_id = dream.enqueue_dream(conn, source=SOURCE)  # summary comes back here
+        api("sendMessage", chat_id=chat_id, text=f"Dreaming queued (event #{event_id}).")
         return
 
     event_id = db.enqueue(conn, text, source=SOURCE,

@@ -13,6 +13,9 @@ through Claude, and writes the reply back.
 - Messages arriving after the run's first result wait for the next run.
 - Timers (set by Claude through mcp_server.py) are checked every tick; due ones
   become events with kind='timer' and run alone.
+- Dreams (kind='dream', nightly or /dream) run in their own session: see dream.py.
+- Memory commits (kind='commit', hourly) version data/memory: see commit.py.
+- Every chat/timer run is appended to data/history/YYYY-MM-DD.md (history.py).
 
 Usage:
     source .envrc
@@ -25,13 +28,23 @@ Only run ONE worker for now (see db.reset_stuck).
 import signal
 import time
 
+import commit
 import db
+import dream
+import history
+import memory
 from kova_core import DEFAULT_MODEL, ensure_claude, log, run_turn
 
 IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
 
 
 def run(conn, events) -> None:
+    if events[0]["kind"] == "dream":   # non-chat events are always claimed alone
+        dream.run(conn, events[0])
+        return
+    if events[0]["kind"] == "commit":
+        commit.run(conn, events[0])
+        return
     batch_id = events[0]["batch_id"]
     model = events[0]["model"] or DEFAULT_MODEL   # first event's model wins
     ids = [e["id"] for e in events]
@@ -50,8 +63,13 @@ def run(conn, events) -> None:
     except Exception as e:  # never let one bad run kill the loop
         result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
+    memory.check()  # every node listed in index.md, even if Claude forgot
+
     if result["ok"]:
         out_ids = db.complete_run(conn, ids, batch_id, result["reply"], result["session_id"])
+        # Recall log (data/history/), with everything that came in during the run.
+        texts = [r["message"] for r in db.events_for_batch(conn, batch_id)]
+        history.log(texts, result["reply"], events[-1]["source"], batch_id, events[0]["kind"])
         log(f"Run {batch_id} done: events {ids} in {time.monotonic() - started:.1f}s "
             f"-> outbox {out_ids}")
     else:
@@ -70,6 +88,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
     ensure_claude()  # install/check once at startup, not per event
     conn = db.connect()
+    memory.ensure()
+    dream.ensure_schedule(conn)
+    commit.ensure_schedule(conn)
 
     n = db.reset_stuck(conn)
     if n:

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""
+Dreaming: a separate run that reviews everything Kova handled since the last dream
+and updates data/memory/ to match. The strategy lives in the dreaming skill
+(data/agent-home/.claude/skills/dreaming/SKILL.md); this file only starts the run.
+
+    nightly        worker creates a system schedule '/dream' at DREAM_CRON (local time)
+    by hand        python3 dream.py           (queues a dream; the worker runs it)
+    from Telegram  send /dream                (summary comes back to Telegram)
+
+A dream is its own session: no chat context, and it doesn't touch the global
+conversation (session.json / history.jsonl). It reads what happened through the
+handled_since MCP tool, which queries events + outbox.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime, timezone
+
+import db
+import memory
+from kova_core import DATA_DIR, log, run_task
+
+DREAM_CRON = "0 3 * * *"          # every night at 03:00 local; missed (asleep) -> runs on wake
+DREAM_MODEL = "opus"              # deciding what's worth remembering is the careful part
+LAST_DREAM = os.path.join(DATA_DIR, "last-dream")   # UTC start time of the last good dream
+EPOCH = "1970-01-01 00:00:00"
+
+
+def last_dream() -> str:
+    try:
+        with open(LAST_DREAM) as f:
+            return f.read().strip() or EPOCH
+    except FileNotFoundError:
+        return EPOCH
+
+
+def ensure_schedule(conn) -> None:
+    tid = db.ensure_system_schedule(conn, "/dream", DREAM_CRON, model=DREAM_MODEL)
+    if tid:
+        log(f"Created nightly dream schedule #{tid} ({DREAM_CRON})")
+
+
+def run(conn, event) -> None:
+    """Worker calls this for an event with kind='dream'."""
+    since = last_dream()
+    started = datetime.now(timezone.utc).strftime(db.TIME_FMT)
+    batch_id = event["batch_id"]
+    log(f"Dream {batch_id}: reviewing everything handled since {since} UTC")
+
+    prompt = (f"Time to dream. Use the dreaming skill to review everything handled since "
+              f"{since} UTC and update your memory to match.")
+    try:
+        result = run_task(prompt, model=event["model"] or DREAM_MODEL, batch_id=batch_id)
+    except Exception as e:
+        result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    memory.check()  # the index rule holds even if the dream forgot a line
+
+    if result["ok"]:
+        result = _cleanup_if_oversized(result, batch_id, event["model"] or DREAM_MODEL)
+        # Only after a dream that finished: a failed dream retries the same window.
+        # The START time, so anything handled during the dream is reviewed next time.
+        with open(LAST_DREAM, "w") as f:
+            f.write(started)
+        db.complete_run(conn, [event["id"]], batch_id, result["reply"], result["session_id"])
+        log(f"Dream {batch_id} done: {result['reply'][:200]!r}")
+    else:
+        status = db.fail(conn, event["id"], result["error"])
+        log(f"Dream {batch_id} failed -> {status}: {result['error'][:200]}")
+
+
+def _cleanup_if_oversized(result: dict, batch_id: str, model: str) -> dict:
+    """
+    The harness checks the dream's work: if the always-loaded files grew past their
+    limits, resume the SAME dream session (it knows what it just did) and ask for a trim.
+    """
+    problems = memory.oversized()
+    if not problems:
+        return result
+    log(f"Dream {batch_id}: {'; '.join(problems)} -> asking for a cleanup")
+    cleanup = run_task(
+        "[System check] " + "; ".join(problems) + ". These files are loaded into every "
+        "session, so get them under the limit with small edits: move detailed or rarely "
+        "needed orders out of instructions.md into a node (with a line in index.md), merge "
+        "nodes on related topics into one, and shorten index lines. Don't lose information, "
+        "move it. Finish with a short summary of what you changed.",
+        model=model, batch_id=batch_id, resume_id=result["session_id"])
+    memory.check()
+    if cleanup["ok"]:
+        result["reply"] += "\n\nCleanup: " + cleanup["reply"]
+    still = memory.oversized()
+    if still:
+        result["reply"] += "\n\n(Still over the limit: " + "; ".join(still) + ")"
+    return result
+
+
+def enqueue_dream(conn, source: str = "none") -> int:
+    """Queue a dream now. source = where the summary goes ('none' = store only)."""
+    return conn.execute("INSERT INTO events (source, message, kind, model) "
+                        "VALUES (?, '/dream', 'dream', ?)", (source, DREAM_MODEL)).lastrowid
+
+
+if __name__ == "__main__":
+    conn = db.connect()
+    event_id = enqueue_dream(conn, source="cli")
+    print(f"Queued dream as event #{event_id} (last dream: {last_dream()} UTC). "
+          f"The worker runs it; the summary shows up in console.py.", file=sys.stderr)

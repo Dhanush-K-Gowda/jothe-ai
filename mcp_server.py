@@ -123,15 +123,48 @@ def list_timers() -> str:
     lines = []
     for t in rows:
         what = "followup" if t["kind"] == "once" else f"schedule '{t['cron']}'"
+        if db.is_system(t["prompt"]):
+            what = f"system {what}"
         lines.append(f"#{t['id']} {what} · next {show(db.to_local(t['next_fire_at']))} "
                      f"· {t['channel']} · {t['model'] or DEFAULT_MODEL} · {t['prompt'][:100]}")
     return "\n".join(lines)
 
 
 def cancel_timer(timer_id: int) -> str:
+    row = conn().execute("SELECT prompt FROM timers WHERE id = ?", (int(timer_id),)).fetchone()
+    if row and db.is_system(row["prompt"]):
+        raise ToolError(f"timer #{timer_id} is Kova's own schedule ({row['prompt']}); "
+                        "only the person can change it")
     if not db.cancel_timer(conn(), int(timer_id)):
         raise ToolError(f"no active timer #{timer_id} (see list_timers)")
     return f"timer #{timer_id} cancelled"
+
+
+REPLY_LIMIT = 800   # chars of each reply shown: enough for context, not a transcript
+
+
+def handled_since(since: str, limit: int = 40) -> str:
+    try:
+        datetime.strptime(since, db.TIME_FMT)
+    except ValueError:
+        raise ToolError("since must be UTC 'YYYY-MM-DD HH:MM:SS'")
+    runs = db.handled_since(conn(), since, int(limit))
+    if not runs:
+        return f"Nothing was handled since {since} UTC."
+    out = []
+    for r in runs:
+        who = "the person" if r["kind"] == "chat" else f"{r['kind']} (NOT the person: a timer you set)"
+        out.append(f"── run {r['batch_id']} · finished {r['finished_at']} UTC · {r['source']} · {who}")
+        for event_id, text in r["messages"]:
+            out.append(f"  #{event_id} {'person' if r['kind'] == 'chat' else r['kind']}: "
+                       + text.replace("\n", "\n    "))
+        reply = r["reply"]
+        if len(reply) > REPLY_LIMIT:
+            reply = reply[:REPLY_LIMIT] + " …[trimmed]"
+        out.append("  kova: " + (reply.replace("\n", "\n    ") or "(no reply stored)"))
+    if len(runs) == int(limit):
+        out.append(f"(limit reached: call again with since='{runs[-1]['finished_at']}')")
+    return "\n".join(out)
 
 
 def tool_specs() -> list[dict]:
@@ -171,6 +204,14 @@ def tool_specs() -> list[dict]:
         {"name": "list_timers",
          "description": "List active follow-ups and schedules with their ids and next run.",
          "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "handled_since",
+         "description": "For dreaming: every run Kova finished after `since` (UTC), oldest "
+                        "first: what the person said (or which timer fired) and Kova's reply. "
+                        "Pages by `limit` runs.",
+         "inputSchema": {"type": "object", "properties": {
+             "since": {"type": "string", "description": "UTC 'YYYY-MM-DD HH:MM:SS'"},
+             "limit": {"type": "integer", "description": "Max runs (default 40)"}},
+             "required": ["since"]}},
         {"name": "cancel_timer",
          "description": "Cancel a follow-up or schedule by id (from list_timers).",
          "inputSchema": {"type": "object", "properties": {
@@ -179,7 +220,7 @@ def tool_specs() -> list[dict]:
 
 
 TOOLS = {f.__name__: f for f in (send_message, set_followup, create_schedule,
-                                 list_timers, cancel_timer)}
+                                 list_timers, cancel_timer, handled_since)}
 
 
 # ---------- JSON-RPC plumbing ----------

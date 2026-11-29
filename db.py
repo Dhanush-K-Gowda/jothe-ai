@@ -360,9 +360,14 @@ def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
         due = conn.execute("SELECT * FROM timers WHERE status = 'active' "
                            "AND next_fire_at <= datetime('now') ORDER BY next_fire_at, id").fetchall()
         for t in due:
+            if is_system(t["prompt"]):
+                # Harness command (e.g. /dream): handled by the worker, goes in as is.
+                kind, message = t["prompt"][1:], t["prompt"]
+            else:
+                kind, message = "timer", _timer_message(t)
             event_id = conn.execute(
-                "INSERT INTO events (source, message, kind, model, meta) VALUES (?, ?, 'timer', ?, ?)",
-                (t["channel"], _timer_message(t), t["model"], json.dumps({"timer_id": t["id"]})),
+                "INSERT INTO events (source, message, kind, model, meta) VALUES (?, ?, ?, ?, ?)",
+                (t["channel"], message, kind, t["model"], json.dumps({"timer_id": t["id"]})),
             ).lastrowid
             if t["kind"] == "once":
                 status, nxt = "done", t["next_fire_at"]
@@ -377,6 +382,49 @@ def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
         conn.execute("ROLLBACK")
         raise
     return fired
+
+
+def is_system(prompt: str) -> bool:
+    """Timers whose prompt is a harness command ('/dream') belong to Kova, not the agent."""
+    return prompt.startswith("/")
+
+
+def ensure_system_schedule(conn: sqlite3.Connection, command: str, cron: str,
+                           model: str | None = None, channel: str = "none") -> int | None:
+    """
+    Make sure the harness's own schedule exists (once). Returns the new timer id,
+    or None if it was already there. channel 'none' = store the reply, deliver nowhere.
+    """
+    if conn.execute("SELECT 1 FROM timers WHERE prompt = ? AND status = 'active'",
+                    (command,)).fetchone():
+        return None
+    return add_timer(conn, "cron", command, channel, Cron(cron).next_after(datetime.now()),
+                     cron=cron, model=model)
+
+
+def handled_since(conn: sqlite3.Connection, since: str, limit: int = 40) -> list[dict]:
+    """
+    Runs finished after `since` (UTC), oldest first, for dreaming:
+    [{batch_id, finished_at, source, kind, messages: [(event_id, text)], reply}]
+    Dream runs themselves are left out. `reply` is everything the run sent on its channel.
+    """
+    rows = conn.execute(
+        "SELECT * FROM events WHERE status = 'done' AND kind NOT IN ('dream', 'commit') "
+        "AND finished_at > ? "
+        "ORDER BY finished_at, id", (since,)).fetchall()
+    runs: dict[str, dict] = {}
+    for e in rows:
+        key = e["batch_id"] or f"event-{e['id']}"
+        run = runs.setdefault(key, {"batch_id": e["batch_id"], "finished_at": e["finished_at"],
+                                    "source": e["source"], "kind": e["kind"], "messages": []})
+        run["messages"].append((e["id"], e["message"]))
+        run["finished_at"] = e["finished_at"]
+    out = list(runs.values())[:limit]
+    for run in out:
+        replies = conn.execute("SELECT text FROM outbox WHERE batch_id = ? AND channel = ? "
+                               "ORDER BY id", (run["batch_id"], run["source"])).fetchall()
+        run["reply"] = "\n".join(r["text"] for r in replies)
+    return out
 
 
 def get(conn: sqlite3.Connection, event_id: int) -> sqlite3.Row | None:

@@ -22,6 +22,12 @@ HOME=$PWD/data/agent-home claude -p "your prompt"
 | `telegram.py` | Telegram source + sender: bot messages in, outbox replies out |
 | `mcp_server.py` | MCP server giving Claude Kova's own tools: timers, schedules, `send_message` |
 | `cron.py` | Small 5-field cron parser (stdlib) for schedules |
+| `memory.py` | Long-term memory: loads `data/memory/` into every run, size limits, index rule, git |
+| `history.py` | Daily conversation log in `data/history/`, secrets masked |
+| `dream.py` | Nightly dream: consolidates memory from everything handled since the last one |
+| `commit.py` | Hourly memory commit with an agent-written message |
+| `data/agent-home/.claude/CLAUDE.md` | Kova's rules: who it is, how to keep memory |
+| `data/agent-home/.claude/skills/dreaming/` | The dreaming skill |
 
 ## Inbox, worker, outbox
 
@@ -185,6 +191,103 @@ Just ask in chat: "remind me in 20 min to stretch", "every weekday at 9 send me 
 sqlite3 -header -column data/kova.db \
   "SELECT id, kind, cron, model, status, datetime(next_fire_at,'localtime') AS next, channel, prompt FROM timers"
 ```
+
+## Memory
+
+Plain markdown files that Claude reads and edits with its normal tools. The harness never
+stores, embeds or retrieves anything itself: it creates the files, loads them, checks
+their size, enforces the index, logs conversations and versions memory.
+
+```
+always in context      ┌─ data/memory/instructions.md   standing orders   (≤ 2000 chars)
+(every run)            └─ data/memory/index.md          1 line per node   (≤ 3000 chars)
+                                │ points to
+read only when needed  ── data/memory/nodes/<slug>.md   the details
+
+searched with grep     ── data/history/YYYY-MM-DD.md    every exchange, read-only
+
+short-term             ── Claude session                resumed if idle < 60 min
+                       ── last 10 exchanges             added to a new session as text
+
+rules                  ── data/agent-home/.claude/CLAUDE.md   how to keep memory (in git)
+```
+
+`data/memory/` and `data/history/` are personal and never in this repo. `data/memory/` is
+its own git repo instead (see "Version history").
+
+### 1. Loaded into every run
+
+`memory.system_prompt()` appends `instructions.md` + `index.md` to every run's system
+prompt, resumed sessions included, so the index is always current. Nodes are not loaded:
+the index is a table of contents. Claude Code loads `CLAUDE.md` (the rules) itself.
+Claude Code's own auto-memory is off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in
+`kova_core.agent_env`), so there's no second memory system.
+
+### 2. Writing during a conversation
+
+No harness code. `CLAUDE.md` tells Kova to save during the turn: standing orders as a line
+in `instructions.md`, everything else as a node plus its index line. Permissions: read/write
+on `data/memory/**`, read-only on `data/history/**`, and its own `CLAUDE.md` can't be edited.
+
+After every run, `memory.check()` enforces **every node is listed in `index.md`** (appends a
+missing line from the node's `description:`) and logs size-limit problems.
+
+### 3. Nightly consolidation: the dream
+
+Catches what wasn't saved during the day and keeps memory tidy (`dream.py` + the
+`dreaming` skill in `data/agent-home/.claude/skills/`).
+
+1. The worker keeps a system schedule `/dream` at `0 3 * * *` (local). Kova can see it
+   but not cancel it. Asleep at 3am → runs once on wake.
+2. A fresh opus session (no chat context, global conversation untouched) is told to use the
+   dreaming skill for everything handled since `data/last-dream`.
+3. The skill calls the `handled_since` MCP tool: runs from `events` + `outbox`, marking which
+   messages were the person and which were timers. Kova's replies are context, not facts.
+4. Small edits only: leave, edit a line, remove a line, add to a node, or new node + index
+   line. Standing orders go to `instructions.md`. Newer beats older.
+5. The harness checks sizes. Over the limit → it resumes the same dream session with a
+   `[System check]` asking to move, merge and shorten.
+6. `data/last-dream` is written only after a dream finishes, so a failed one retries the
+   same window.
+
+By hand: send `/dream` on Telegram (summary comes back there) or `python3 dream.py`.
+Scheduled dreams store their summary in the outbox on channel `none` (kept, not delivered).
+
+### 4. Conversation log (recall, not memory)
+
+`history.py` appends every chat/timer run to `data/history/YYYY-MM-DD.md`: messages only,
+no tool calls, secrets masked as `***` (values of `*TOKEN*`/`*KEY*`/`*SECRET*`/`*PASSWORD*`
+env vars, plus common token and `password: …` patterns). Kova greps it when you mention
+something it doesn't remember; it can't edit it.
+
+### 5. Version history
+
+`data/memory/` is a git repo. The worker keeps a system schedule `/commit` every hour:
+if memory changed, a fresh sonnet session reviews the diff and writes the commit message,
+and the harness commits (Kova has no git/Bash permission, so it can't rewrite history).
+If the repo has an `origin` remote, it's pushed.
+
+```bash
+git -C data/memory log -p           # every memory change
+git -C data/memory revert <sha>     # undo one
+# optional backup: a separate PRIVATE repo
+gh repo create kova-memory --private && git -C data/memory remote add origin git@github.com:<you>/kova-memory.git
+```
+
+### Inspect
+
+```bash
+python3 memory.py                   # check rules + print what's loaded every run
+python3 dream.py                    # queue a dream now
+python3 commit.py                   # queue a memory commit now
+```
+
+### Limits
+
+- No semantic search: the index + grep work while memory is small; the size limits keep it small.
+- Memory saved during the day can be untidy until the night's dream.
+- Timers fire only between runs, and only while the worker runs.
+- Only the worker path uses memory; `run_claude.py` one-shots don't.
 
 ## What `run_claude.py` does
 
