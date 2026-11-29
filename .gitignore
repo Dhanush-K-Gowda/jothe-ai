@@ -1,0 +1,26 @@
+# Secrets
+.envrc
+.env
+
+# Python
+__pycache__/
+*.pyc
+
+# Runtime data: queue DB, session pointer, chat history
+data/*
+!data/agent-home/
+
+# Agent home: ignore everything Claude writes (account, transcripts, caches, plugin installs)...
+data/agent-home/*
+data/agent-home/.claude/*
+
+# ...but keep the agent's own config, which is the "source code" of the agent
+!data/agent-home/.claude/
+!data/agent-home/.claude/CLAUDE.md
+!data/agent-home/.claude/settings.json
+!data/agent-home/.claude/skills/
+!data/agent-home/.claude/agents/
+!data/agent-home/.claude/commands/
+
+# OS
+.DS_Store
