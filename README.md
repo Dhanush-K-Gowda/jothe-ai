@@ -1,436 +1,352 @@
+<div align="center">
+
 # Jothe
 
-A small Python wrapper that runs Claude Code headless (`claude -p`) as an isolated agent
-with its own config, skills, and plugins, separate from your personal `~/.claude`.
+**An always-on personal assistant built on Claude Code.**
+It lives on your machine, talks to you over Telegram, remembers what matters, and tidies its memory while you sleep.
 
-It is equivalent to:
+*Jothe* (ಜೊತೆ) is Kannada for "with you".
 
-```bash
-HOME=$PWD/data/agent-home claude -p "your prompt"
-```
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-none-2ea44f)
+![Runs on](https://img.shields.io/badge/runs%20on-Claude%20Code-D97757)
 
-## Files
-
-| File | Role |
-|---|---|
-| `jothe_core.py` | Shared logic: install Claude, sessions, `ask()`, `run_turn()` (batch + steering) |
-| `run_claude.py` | Run one prompt directly, no queue |
-| `db.py` | SQLite inbox (`events`) and `outbox` in `data/jothe.db` |
-| `enqueue.py` | Add a message to the inbox |
-| `worker.py` | Loop forever: claim pending events, run Claude, put the reply in the outbox |
-| `console.py` | The cli channel's sender: watch the outbox and print replies |
-| `telegram.py` | Telegram source + sender: bot messages in, outbox replies out |
-| `mcp_server.py` | MCP server giving Claude Jothe's own tools: timers, schedules, `send_message` |
-| `cron.py` | Small 5-field cron parser (stdlib) for schedules |
-| `memory.py` | Long-term memory: loads `data/memory/` into every run, size limits, index rule, git |
-| `history.py` | Daily conversation log in `data/history/`, secrets masked |
-| `dream.py` | Nightly dream: consolidates memory from everything handled since the last one |
-| `commit.py` | Hourly memory commit with an agent-written message |
-| `data/agent-home/.claude/CLAUDE.md` | Jothe's rules: who it is, how to keep memory |
-| `data/agent-home/.claude/skills/dreaming/` | The dreaming skill |
-
-## Inbox, worker, outbox
+</div>
 
 ```
-enqueue.py ─▶ events (inbox) ─▶ worker.py ─▶ claude ─▶ outbox ─▶ console.py
+you   ▸ remind me in 20 min to call Asha
+jothe ▸ Done. I'll ping you at 21:40.
+        …
+jothe ▸ Time to call Asha.
+
+you   ▸ from now on keep replies short
+jothe ▸ Got it.                         ← saved as a standing order, quietly
 ```
 
-```bash
-source .envrc
-python3 worker.py                              # terminal 1, keep running
-python3 console.py                             # terminal 2, shows replies as they arrive
+## Why
 
-python3 enqueue.py "summarize the logs"        # terminal 3
-python3 enqueue.py "what's 2+2" --wait         # or block and print the reply right here
-python3 enqueue.py "hard one" --model opus
-```
+Chat assistants forget you between tabs. Jothe is one long conversation with one person:
+it runs headless Claude Code (`claude -p`) as an isolated agent with its own config, a
+queue in front of it, and plain-markdown memory it maintains itself. No vector DB, no
+framework, no pip install: just the Python standard library and SQLite.
 
-### `events` (inbox)
+## Features
 
-`id, source, message, status, error, attempts, model, session_id, batch_id, kind,
-created_at, started_at, finished_at` (times are UTC). No replies here.
+- **Telegram and terminal**: message it from your phone, or from the CLI. Same conversation either way.
+- **Batching and steering**: a burst of messages becomes one request; a message sent mid-task is
+  fed into the running agent so it can change course.
+- **Timers and schedules**: "remind me at 9", "every weekday at 8 send me a plan". Exposed to
+  Claude as MCP tools from a tiny hand-rolled server.
+- **Long-term memory**: markdown notes with an index, loaded into every run, edited by the agent
+  during the conversation.
+- **Dreaming**: every night a fresh session reviews the day and consolidates memory: adds what
+  was missed, fixes what changed, merges duplicates.
+- **Recall log**: every exchange in a daily markdown file the agent can grep but not edit,
+  with secrets masked.
+- **Versioned memory**: hourly commits with agent-written messages, so every change can be seen and undone.
+- **Isolated**: its own `HOME`, skills and settings; your personal `~/.claude` is untouched.
 
-```
-pending -> processing -> done
-                      -> pending   (error, attempts < 3: retried)
-                      -> failed    (3 attempts used up)
-```
-
-- The worker claims events (`pending` -> `processing`) inside a `BEGIN IMMEDIATE`
-  transaction, so an event can't be picked twice.
-- On startup, anything still `processing` was interrupted (crash, Ctrl-C) and is reset to
-  `pending`. That's only safe with **one worker**.
-- Ctrl-C or SIGTERM stops the worker cleanly.
-- `source` is free text (only `cli` for now). Integrations add rows with their own source.
-- Everything shares one global conversation: it's a personal assistant (see Sessions).
-
-### `outbox`
-
-`id, channel, text, status, batch_id, error, created_at, sent_at`
+## How it fits together
 
 ```
-pending -> sent | failed
+ Telegram ─┐                                                        ┌─▶ Telegram
+           ├─▶ events (inbox) ─▶ worker ─▶ claude -p ─▶ outbox ─────┤
+ CLI ──────┘        ▲              │          │  ▲                  └─▶ console
+                    │              │          │  └── mcp_server.py   (timers, send_message)
+          due timers, /dream,      │          └───── data/memory     (read + write)
+          /commit (system cron)    │                 data/history    (read-only)
+                                   └──▶ history log, memory index check
 ```
 
-- One run gives **one** outbox row per channel, not one per event. A burst of 3 cli
-  messages gives 1 reply.
-- Marking events `done` and inserting the outbox row happen in one transaction, so a
-  crash can't leave finished events without a reply.
-- `batch_id` links a reply to the events it answered.
-- Each channel has a sender that delivers its pending rows and marks them `sent`.
-  For `cli` that's `console.py` (or `enqueue.py --wait`). Telegram etc. get their own later.
-- `python3 console.py --once` prints what's pending and exits; `--once --peek` doesn't mark
-  rows as sent.
+One worker, one global conversation, one SQLite file (`data/jothe.db`). Every message is a
+row in `events`; every reply is a row in `outbox`; each channel has a sender that delivers
+its rows.
 
-### Batching and steering
+## Quick start
 
-```
-batch:     [msg1, msg2, msg3] ──▶ start claude ──▶ reply
-steering:  msg1 ──▶ start claude ──▶ working... ◀── msg2 ──▶ adjusts ──▶ reply
-```
+Requires macOS or Linux and Python 3.10+. Claude Code is installed automatically if missing.
 
-Jothe is a personal assistant, so all chat messages are yours and a burst is one thought.
-
-- **Batch**: chat messages already pending when a run starts are joined into one prompt
-  ("The user sent several messages. Answer them together: ...").
-- **Steering**: the run uses `--input-format stream-json` with stdin kept open. About once a
-  second the worker claims new chat messages and writes them into the running claude
-  process. Claude picks them up at its next step and can change direction.
-- On the first `result`, stdin closes. Later messages wait for the next run.
-- **One reply per run**: all the run's events share a `batch_id` and one outbox reply.
-- A failed run retries all its events together.
-- `kind` column: `chat` events merge and steer. Future non-chat events (timers, memory jobs)
-  will run alone.
-
-Inspect the queue:
-
-```bash
-sqlite3 -box data/jothe.db \
-  "select id, source, status, batch_id, substr(message,1,40) msg from events order by id desc limit 20"
-sqlite3 -box data/jothe.db \
-  "select id, channel, status, batch_id, substr(text,1,40) text from outbox order by id desc limit 20"
-```
-
-## Telegram
-
-`telegram.py` is both the telegram **source** (messages go into `events`) and the
-telegram **sender** (replies come from `outbox`), in one process:
-
-```
-Telegram ──getUpdates──▶ receiver thread ──▶ events (source='telegram')
-                                                 │ worker.py
-Telegram ◀──sendMessage── sender loop ◀── outbox (channel='telegram')
-```
-
-### Connect it
-
-1. **Create a bot**: in Telegram, open **@BotFather**, send `/newbot`, pick a name and a
-   username ending in `bot`. BotFather replies with a token like `123456:ABC-...`.
-2. **Save the token** (copy it first; this avoids line-wrap problems):
-   ```bash
-   printf 'export TELEGRAM_BOT_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" >> .envrc
-   ```
-3. **Find your chat id**: run `python3 telegram.py`, then send your bot any message.
-   The log prints `Ignored message from unauthorized chat 123456789 ...`.
-4. **Allow only you**:
-   ```bash
-   echo 'export TELEGRAM_ALLOWED_CHAT_ID=123456789' >> .envrc
-   ```
-5. **Run it** (restart telegram.py so it picks up the new values):
-   ```bash
-   python3 worker.py      # terminal 1
-   python3 telegram.py    # terminal 2
-   ```
-   Then message your bot. You'll see "typing...", then the reply threaded under your message.
-
-### Behaviour
-
-- Only `TELEGRAM_ALLOWED_CHAT_ID` is served. Anyone can find a bot by its username, and
-  Jothe has tool access to your machine.
-- Long polling: `getUpdates` waits up to 25s for new messages, so replies are near-instant
-  without spamming the API. The last update id is saved in `data/telegram_offset`, so a
-  restart doesn't re-enqueue messages.
-- Telegram and cli messages share the global conversation and can batch or steer each other.
-  A run that answered both gets one outbox row per channel.
-- Replies are sent as plain text, split at Telegram's 4096-char limit.
-- Send errors: network or 5xx errors are retried; 4xx errors mark the outbox row `failed`.
-- Text only for now. `/start` gets a greeting.
-- 👀 reaction on your message once the worker picks it up (batched or steered).
-
-## Tools: timers and schedules (MCP)
-
-```
-claude ──stdio JSON-RPC──▶ mcp_server.py ──▶ timers table / outbox
-worker, every tick: due timers ──▶ events (kind='timer') ──▶ normal run ──▶ outbox
-```
-
-Every run, the worker starts claude with `--mcp-config` pointing at `mcp_server.py` and
-`--allowedTools mcp__jothe` (pre-approved, since `-p` can't ask). Claude launches the
-server itself; `JOTHE_BATCH_ID` in its env tells it which run (and so which channel) it serves.
-
-| Tool | What it does |
-|---|---|
-| `send_message(text)` | Outbox row right now: progress updates mid-run ("on it…") |
-| `set_followup(note, in_minutes \| at, model?)` | One-shot timer. `at` = local `YYYY-MM-DD HH:MM` |
-| `create_schedule(cron, prompt, model?)` | Repeating job, 5-field cron in local time (`0 9 * * 1-5`) |
-| `list_timers()` | Active timers with ids and next run |
-| `cancel_timer(timer_id)` | Stop one |
-
-Just ask in chat: "remind me in 20 min to stretch", "every weekday at 9 send me a plan for the day".
-
-- When a timer fires, the worker turns it into an event with `kind='timer'` and
-  `source` = the channel that set it, so the reply goes back there, and `model` = the
-  timer's model (NULL = default sonnet).
-- `once` timers become `done`; `cron` ones move `next_fire_at` forward. Times are stored in UTC.
-- Timers only fire between runs (a long run delays them) and only while the worker runs.
-  If the worker was down, a missed schedule runs once on restart, not once per missed slot.
-- The server is hand-rolled JSON-RPC: `initialize`, `tools/list`, `tools/call`. Tool
-  mistakes come back as `isError: true` results so Claude can fix the call.
-
-```bash
-sqlite3 -header -column data/jothe.db \
-  "SELECT id, kind, cron, model, status, datetime(next_fire_at,'localtime') AS next, channel, prompt FROM timers"
-```
-
-## Memory
-
-Plain markdown files that Claude reads and edits with its normal tools. The harness never
-stores, embeds or retrieves anything itself: it creates the files, loads them, checks
-their size, enforces the index, logs conversations and versions memory.
-
-```
-always in context      ┌─ data/memory/instructions.md   standing orders   (≤ 2000 chars)
-(every run)            └─ data/memory/index.md          1 line per node   (≤ 3000 chars)
-                                │ points to
-read only when needed  ── data/memory/nodes/<slug>.md   the details
-
-searched with grep     ── data/history/YYYY-MM-DD.md    every exchange, read-only
-
-short-term             ── Claude session                resumed if idle < 60 min
-                       ── last 10 exchanges             added to a new session as text
-
-rules                  ── data/agent-home/.claude/CLAUDE.md   how to keep memory (in git)
-```
-
-`data/memory/` and `data/history/` are personal and never in this repo. `data/memory/` is
-its own git repo instead (see "Version history").
-
-### 1. Loaded into every run
-
-`memory.system_prompt()` appends `instructions.md` + `index.md` to every run's system
-prompt, resumed sessions included, so the index is always current. Nodes are not loaded:
-the index is a table of contents. Claude Code loads `CLAUDE.md` (the rules) itself.
-Claude Code's own auto-memory is off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in
-`jothe_core.agent_env`), so there's no second memory system.
-
-### 2. Writing during a conversation
-
-No harness code. `CLAUDE.md` tells Jothe to save during the turn: standing orders as a line
-in `instructions.md`, everything else as a node plus its index line. Permissions: read/write
-on `data/memory/**`, read-only on `data/history/**`, and its own `CLAUDE.md` can't be edited.
-
-After every run, `memory.check()` enforces **every node is listed in `index.md`** (appends a
-missing line from the node's `description:`) and logs size-limit problems.
-
-### 3. Nightly consolidation: the dream
-
-Catches what wasn't saved during the day and keeps memory tidy (`dream.py` + the
-`dreaming` skill in `data/agent-home/.claude/skills/`).
-
-1. The worker keeps a system schedule `/dream` at `0 3 * * *` (local). Jothe can see it
-   but not cancel it. Asleep at 3am → runs once on wake.
-2. A fresh opus session (no chat context, global conversation untouched) is told to use the
-   dreaming skill for everything handled since `data/last-dream`.
-3. The skill calls the `handled_since` MCP tool: runs from `events` + `outbox`, marking which
-   messages were the person and which were timers. Jothe's replies are context, not facts.
-4. Small edits only: leave, edit a line, remove a line, add to a node, or new node + index
-   line. Standing orders go to `instructions.md`. Newer beats older.
-5. The harness checks sizes. Over the limit → it resumes the same dream session with a
-   `[System check]` asking to move, merge and shorten.
-6. `data/last-dream` is written only after a dream finishes, so a failed one retries the
-   same window.
-
-By hand: send `/dream` on Telegram (summary comes back there) or `python3 dream.py`.
-Scheduled dreams store their summary in the outbox on channel `none` (kept, not delivered).
-
-### 4. Conversation log (recall, not memory)
-
-`history.py` appends every chat/timer run to `data/history/YYYY-MM-DD.md`: messages only,
-no tool calls, secrets masked as `***` (values of `*TOKEN*`/`*KEY*`/`*SECRET*`/`*PASSWORD*`
-env vars, plus common token and `password: …` patterns). Jothe greps it when you mention
-something it doesn't remember; it can't edit it.
-
-### 5. Version history
-
-`data/memory/` is a git repo. The worker keeps a system schedule `/commit` every hour:
-if memory changed, a fresh sonnet session reviews the diff and writes the commit message,
-and the harness commits (Jothe has no git/Bash permission, so it can't rewrite history).
-If the repo has an `origin` remote, it's pushed.
-
-```bash
-git -C data/memory log -p           # every memory change
-git -C data/memory revert <sha>     # undo one
-# optional backup: a separate PRIVATE repo
-gh repo create jothe-memory --private && git -C data/memory remote add origin git@github.com:<you>/jothe-memory.git
-```
-
-### Inspect
-
-```bash
-python3 memory.py                   # check rules + print what's loaded every run
-python3 dream.py                    # queue a dream now
-python3 commit.py                   # queue a memory commit now
-```
-
-### Limits
-
-- No semantic search: the index + grep work while memory is small; the size limits keep it small.
-- Memory saved during the day can be untidy until the night's dream.
-- Timers fire only between runs, and only while the worker runs.
-- Only the worker path uses memory; `run_claude.py` one-shots don't.
-
-## What `run_claude.py` does
-
-1. Checks the OS (macOS or Linux only).
-2. Looks for `claude` on `PATH`, then in `~/.local/bin/claude`.
-3. If it's missing, downloads and runs the official installer (`https://claude.ai/install.sh`).
-4. Runs `claude -p "<prompt>" --model sonnet` with `HOME` set to `data/agent-home`, so Claude loads
-   the agent's own `.claude/` config instead of yours.
-5. Exits with Claude's exit code. Script logs go to stderr, Claude's answer to stdout.
-
-## Setup
-
-### 1. Create an auth token
-
-With a fake `HOME`, the agent can't see your normal login (Keychain / `~/.claude.json`),
-so it needs a long-lived token:
+**1. Create a long-lived token.** The agent runs under its own `HOME`, so it can't see your
+normal login:
 
 ```bash
 claude setup-token
-```
-
-### 2. Save it to `.envrc`
-
-Copy the token, then write it in a way that can't wrap across lines:
-
-```bash
 printf 'export CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" > .envrc
 ```
 
-Check it:
+(`ANTHROPIC_API_KEY` works too. `.envrc` is git-ignored and loaded automatically.)
+
+**2. Start the worker** and leave it running:
 
 ```bash
-wc -l .envrc   # must be 1
-source .envrc
-echo "${CLAUDE_CODE_OAUTH_TOKEN:0:14}... (${#CLAUDE_CODE_OAUTH_TOKEN} chars)"
+python3 worker.py
 ```
 
-`ANTHROPIC_API_KEY` works instead of the OAuth token too.
-
-### 3. Keep secrets out of git
-
-`.gitignore`:
-
-```
-.envrc
-data/agent-home/.claude.json
-```
-
-## Usage
-
-The agent home and session data are always in `data/` next to the script, wherever you run it from:
+**3. Talk to it from the terminal:**
 
 ```bash
-source .envrc
-python3 run_claude.py "what is the capital of France?"
-
-# prompt from stdin
-echo "summarize this" | python3 run_claude.py
-
-# extra flags for claude go after --
-python3 run_claude.py "list files" -- --output-format json
-python3 run_claude.py "show git status" -- --allowedTools "Bash(git *)"
-
-# model defaults to sonnet; override with --model
-python3 run_claude.py "hard question" --model opus
-
-# use a different agent home
-python3 run_claude.py "hi" --home /path/to/other-agent-home
-
-# answer only, no script logs
-python3 run_claude.py "hi" 2>/dev/null
+python3 console.py                     # another terminal: shows replies as they arrive
+python3 enqueue.py "what's on my mind?"
+python3 enqueue.py "what's 2+2" --wait # or wait for the reply right here
 ```
 
-## Sessions
+**4. Connect Telegram** (optional, recommended):
 
-There is one global conversation, stored in `data/`:
+1. In Telegram, open **@BotFather** → `/newbot` → copy the token.
+2. `printf 'export TELEGRAM_BOT_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" >> .envrc`
+3. `python3 telegram.py`, then message your bot. The log prints
+   `Ignored message from unauthorized chat 123456789`.
+4. `echo 'export TELEGRAM_ALLOWED_CHAT_ID=123456789' >> .envrc` and restart `telegram.py`.
 
-| File | Contents |
+Only that chat is ever served: anyone can find a bot by username, and Jothe can act on your machine.
+
+**5. Say hi.** You'll get 👀 when it picks your message up, "typing…" while it works, and
+the reply threaded under your message.
+
+## Commands
+
+| | |
 |---|---|
-| `data/session.json` | current `session_id`, `model`, `cwd`, `last_used` |
-| `data/history.jsonl` | text-only log: one `{prompt, reply}` per message, no tool calls |
+| `python3 worker.py` | The agent loop. Run exactly one. |
+| `python3 telegram.py` | Telegram in and out. |
+| `python3 console.py` | Terminal channel: prints replies (`--once`, `--once --peek`). |
+| `python3 enqueue.py "msg"` | Send a message (`--wait`, `--model opus`). |
+| `python3 run_claude.py "msg"` | One-off prompt, no queue, no memory. |
+| `python3 dream.py` | Dream now (or send `/dream` on Telegram). |
+| `python3 commit.py` | Commit memory now. |
+| `python3 memory.py` | Check memory rules and print what's loaded every run. |
 
-On each message:
+## How it works
 
-- **Resume** (`--resume <session_id>`) if the model and folder are the same as last time
-  and the last message was less than 60 minutes ago.
-- **Otherwise start a new session**, seeded through `--append-system-prompt` with the last 10
-  prompt/reply pairs (replies trimmed to 1500 chars). This happens when the model
-  changes, the folder changes (Claude stores sessions per folder, so `--resume` can't find
-  them from elsewhere), more than 60 minutes have passed, or you pass `--new`.
-- If a resume fails, the script retries once as a new, seeded session.
+<details>
+<summary><b>Inbox, worker, outbox</b></summary>
 
-Tunables at the top of `run_claude.py`: `RESUME_WINDOW_SECS`, `CONTEXT_PAIRS`, `MAX_REPLY_CHARS`.
+<br>
 
-Wipe all memory: `rm data/session.json data/history.jsonl`.
+```
+events:  pending ─▶ processing ─▶ done
+                              ├─▶ pending   (error, attempts < 3: retried)
+                              └─▶ failed    (3 attempts used up)
+outbox:  pending ─▶ sent | failed
+```
 
-Replies come back via `--output-format json`, so output appears when the run finishes,
-not streamed.
+- The worker claims events inside `BEGIN IMMEDIATE`, so nothing is picked twice.
+- On startup, anything still `processing` was interrupted and goes back to `pending`.
+  That's only safe with one worker.
+- Marking events `done` and writing the reply happen in one transaction: a crash can't
+  leave finished events without a reply.
+- One run gives one reply per channel, linked to its events by `batch_id`.
+- `kind` separates chat from harness jobs: `chat`, `timer`, `dream`, `commit`. Non-chat
+  events always run alone.
+
+```bash
+sqlite3 -box data/jothe.db "select id, source, kind, status, batch_id, substr(message,1,40) msg from events order by id desc limit 20"
+sqlite3 -box data/jothe.db "select id, channel, status, batch_id, substr(text,1,40) text from outbox order by id desc limit 20"
+```
+
+</details>
+
+<details>
+<summary><b>Batching and steering</b></summary>
+
+<br>
+
+```
+batch:     [msg1, msg2, msg3] ──▶ start claude ──▶ reply
+steering:  msg1 ──▶ start claude ──▶ working… ◀── msg2 ──▶ adjusts ──▶ reply
+```
+
+It's one person's assistant, so a burst of messages is one thought.
+
+- **Batch**: chat messages already pending when a run starts are joined into one prompt.
+- **Steering**: runs use `--input-format stream-json` with stdin open. About once a second
+  the worker claims new messages and writes them into the running process; Claude picks
+  them up at its next step.
+- On the first `result`, stdin closes. Later messages wait for the next run.
+- A failed run retries all its events together.
+
+</details>
+
+<details>
+<summary><b>Sessions and short-term context</b></summary>
+
+<br>
+
+- **Resume** the current Claude session if the model and folder match and the last message
+  was under 60 minutes ago.
+- **Otherwise start fresh**, seeded with the last 10 text-only exchanges from
+  `data/history.jsonl` (replies trimmed to 1500 chars). No tool calls are carried over.
+- A failed resume is retried once as a fresh, seeded session.
+
+Tunables at the top of `jothe_core.py`: `RESUME_WINDOW_SECS`, `CONTEXT_PAIRS`, `MAX_REPLY_CHARS`.
+To reset short-term context only: `rm data/session.json data/history.jsonl`.
+
+</details>
+
+<details>
+<summary><b>Tools: timers, schedules, mid-task messages (MCP)</b></summary>
+
+<br>
+
+Each run starts `claude` with `--mcp-config` pointing at `mcp_server.py`, a ~300-line
+stdlib JSON-RPC server (`initialize`, `tools/list`, `tools/call`). Claude launches it;
+`JOTHE_BATCH_ID` tells it which run, and so which channel, it serves.
+
+| Tool | What it does |
+|---|---|
+| `send_message(text)` | Message you right now, before the final reply ("on it…") |
+| `set_followup(note, in_minutes \| at, model?)` | One-shot timer; `at` is local `YYYY-MM-DD HH:MM` |
+| `create_schedule(cron, prompt, model?)` | Repeating job, 5-field cron in local time |
+| `list_timers()` / `cancel_timer(id)` | See and stop them |
+| `handled_since(since)` | Everything handled since a time (used by dreaming) |
+
+- A due timer becomes an event with `kind='timer'` and replies on the channel that set it.
+- Times are stored in UTC; cron is evaluated in local time by `cron.py`.
+- Timers fire between runs and only while the worker runs. A missed schedule runs once on
+  wake, not once per missed slot.
+- Tool errors come back as `isError: true`, so Claude can fix its call.
+
+</details>
+
+<details>
+<summary><b>Memory</b></summary>
+
+<br>
+
+Plain markdown that Claude reads and edits with its normal tools. The harness never stores,
+embeds or retrieves anything: it creates the files, loads them, checks their size,
+enforces the index, and versions them.
+
+```
+always in context      ┌─ data/memory/instructions.md   standing orders  (≤ 2000 chars)
+(every run)            └─ data/memory/index.md          1 line per note  (≤ 3000 chars)
+                                 │ points to
+read when relevant     ── data/memory/nodes/<slug>.md   the details
+
+searched with grep     ── data/history/YYYY-MM-DD.md    every exchange, read-only
+
+rules                  ── data/agent-home/.claude/CLAUDE.md   how to keep memory
+```
+
+- **Loaded every run**: `instructions.md` and `index.md` are appended to the system prompt,
+  resumed sessions included. Notes are opened only when the index points to them.
+- **Written during the turn**: standing orders as a line in `instructions.md`, everything
+  else as a note plus its index line.
+- **Permissions**: read/write `data/memory/`, read-only `data/history/`, and it can't edit
+  its own `CLAUDE.md`.
+- **Index rule**: after every run, any note missing from `index.md` is added from its
+  `description:`.
+- Claude Code's own auto-memory is turned off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), so
+  there's exactly one memory system.
+
+`data/memory/` and `data/history/` are personal and never part of this repo.
+
+</details>
+
+<details>
+<summary><b>Dreaming</b></summary>
+
+<br>
+
+Catches what wasn't saved during the day, and keeps memory small and current.
+
+1. A system schedule queues `/dream` at 03:00 local (asleep? it runs once on wake). Jothe
+   can see it but not cancel it.
+2. A fresh opus session, outside the main conversation, runs the `dreaming` skill over
+   everything handled since `data/last-dream`.
+3. It reads runs through `handled_since`, which marks what you said versus what a timer
+   triggered. Jothe's own replies are context, never facts about you.
+4. Small edits only: keep, edit a line, remove a line, add to a note, or a new note plus its
+   index line. Newer beats older.
+5. If `instructions.md` or `index.md` end up over their limit, the harness resumes the same
+   session with a `[System check]` to move, merge and shorten.
+6. `last-dream` is written only after success, so a failed dream retries the same window.
+
+Send `/dream` on Telegram to run one now; the summary comes back to you. Nightly summaries
+are stored on outbox channel `none`.
+
+</details>
+
+<details>
+<summary><b>History and version control</b></summary>
+
+<br>
+
+**History.** Every chat and timer run is appended to `data/history/YYYY-MM-DD.md`: messages
+only, no tool calls. Values of `*TOKEN*` / `*KEY*` / `*SECRET*` / `*PASSWORD*` env vars and
+common token patterns become `***`.
+
+**Versions.** `data/memory/` is its own git repo. Every hour, if it changed, a fresh sonnet
+session reads the diff and writes the commit message; the harness runs git. Jothe has no
+git or shell access, so it can't rewrite history.
+
+```bash
+git -C data/memory log -p          # every memory change
+git -C data/memory revert <sha>    # undo one
+
+# optional backup: a separate PRIVATE repo, pushed after every commit
+gh repo create jothe-memory --private
+git -C data/memory remote add origin git@github.com:<you>/jothe-memory.git
+```
+
+</details>
+
+## Project layout
+
+```
+jothe_core.py      install Claude, sessions, run_turn (batch + steering), run_task
+worker.py          the loop: timers → claim → run → outbox → history
+db.py              SQLite: events, outbox, timers
+telegram.py        Telegram receiver + sender
+console.py         terminal sender
+enqueue.py         send a message from the CLI
+run_claude.py      one-off prompt, no queue
+mcp_server.py      Jothe's tools for Claude (stdlib JSON-RPC over stdio)
+cron.py            5-field cron parser
+memory.py          memory loading, limits, index rule, git
+history.py         daily conversation log with masking
+dream.py           nightly memory consolidation
+commit.py          hourly memory commits
+
+data/
+├── agent-home/.claude/
+│   ├── CLAUDE.md               who Jothe is, how it keeps memory      (in git)
+│   └── skills/dreaming/        the dreaming skill                      (in git)
+├── memory/                     long-term memory, its own git repo      (personal)
+├── history/                    daily logs                              (personal)
+└── jothe.db                    queue, outbox, timers                   (personal)
+```
 
 ## Configuring the agent
 
-Everything under `data/agent-home/.claude/` is the agent's user-level config:
-
-```
-data/agent-home/
-├── .claude.json               # account/state (created by Claude, don't commit)
-└── .claude/
-    ├── CLAUDE.md              # agent instructions / persona
-    ├── settings.json          # permissions, hooks, enabledPlugins
-    ├── skills/<name>/SKILL.md # skills
-    ├── agents/                # subagents
-    └── commands/              # slash commands
-```
-
-The working directory isn't changed, so the agent operates on whatever folder you run the
-script from, and that folder's project-level `.claude/` / `CLAUDE.md` / `.mcp.json` load too.
-
-### Permissions
-
-`-p` mode is non-interactive, so tools that need approval won't run. Allow them up front in
-`data/agent-home/.claude/settings.json`:
+`data/agent-home/.claude/` is the agent's user-level Claude Code config: add skills,
+subagents, slash commands, or a `settings.json`. In `-p` mode nothing can ask for
+permission, so Jothe gets exactly the access it's granted up front: its MCP tools, its
+memory folder, and read access to history. To give it more:
 
 ```json
-{
-  "permissions": {
-    "allow": ["Read", "Bash(git *)"]
-  }
-}
+{ "permissions": { "allow": ["Bash(git status)", "WebSearch"] } }
 ```
-
-or per run with `-- --allowedTools ...`.
 
 ## Troubleshooting
 
-| Symptom | Cause / fix |
+| Symptom | Fix |
 |---|---|
-| `Not logged in · Please run /login` | Token not set. `source .envrc` in this terminal. |
-| `.envrc:2: command not found: ...` | Token was split across two lines. Rewrite `.envrc` with the `pbpaste` command above. |
-| `Install finished but 'claude' was not found` | Add `~/.local/bin` to `PATH`. |
-| Agent ignores your skills | Check they're under `data/agent-home/.claude/`, and that you ran the script from the project folder. |
+| `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` missing from `.envrc`. |
+| `.envrc:2: command not found` | The token wrapped onto two lines. Rewrite it with the `printf … pbpaste` command. |
+| `CERTIFICATE_VERIFY_FAILED` (python.org Python on macOS) | Run *Install Certificates.command*, or `pip install --user certifi` and `export SSL_CERT_FILE=$(python3 -m certifi)` in `.envrc`. |
+| Telegram message ignored | Your chat id isn't `TELEGRAM_ALLOWED_CHAT_ID`; the log prints the right one. |
+| `'claude' was not found` after install | Add `~/.local/bin` to `PATH`. |
 
-To compare against a normal run:
+## Limits
 
-```bash
-HOME=$PWD/data/agent-home claude -p "hi" --debug 2>&1 | grep -iE "auth|config" | head
-```
+- No semantic search: an index plus grep works while memory is small, and the size limits keep it small.
+- One worker, one person. Timers and dreams wait for the current run to finish.
+- Memory saved during the day can be untidy until that night's dream.
+- Text only on Telegram for now.
+
+## Credits
+
+Inspired by the *Build Self-Improving Always-On Agents* talk and
+[neural-agent](https://github.com/avbiswas/neural-agent), whose dreaming skill and memory
+layout Jothe adapts.
