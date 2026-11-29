@@ -1,6 +1,6 @@
 ---
 name: dreaming
-description: Review everything Kova handled since the last dream and update memory (data/memory) to match. Use when it's time to dream.
+description: Review everything Jothe handled since the last dream and update memory (data/memory) to match. Use when it's time to dream.
 ---
 
 # Dreaming

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kova Telegram bridge: the telegram source AND the telegram sender, in one process.
+Jothe Telegram bridge: the telegram source AND the telegram sender, in one process.
 
     Telegram ──getUpdates──▶ receiver thread ──▶ events (source='telegram')
                                                      │ worker.py
@@ -9,7 +9,7 @@ Kova Telegram bridge: the telegram source AND the telegram sender, in one proces
 - Receiver: long-polls getUpdates and enqueues text messages from YOUR chat only.
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
   message in that run) and marks them sent. Reacts 👀 to a message once the worker
-  picks it up, and shows "typing..." while Kova works.
+  picks it up, and shows "typing..." while Jothe works.
 
 Setup (see README): put TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID in .envrc.
 
@@ -30,7 +30,7 @@ import urllib.request
 
 import db
 import dream
-from kova_core import DATA_DIR, log
+from jothe_core import DATA_DIR, log
 
 SOURCE = "telegram"
 OFFSET_FILE = os.path.join(DATA_DIR, "telegram_offset")
@@ -106,7 +106,7 @@ def handle_message(conn, msg: dict) -> None:
         api("sendMessage", chat_id=chat_id, text="I can only read text messages for now.")
         return
     if text.strip() == "/start":
-        api("sendMessage", chat_id=chat_id, text="Kova is here. Send me anything.")
+        api("sendMessage", chat_id=chat_id, text="Jothe is here. Send me anything.")
         return
     if text.strip() == "/dream":
         event_id = dream.enqueue_dream(conn, source=SOURCE)  # summary comes back here

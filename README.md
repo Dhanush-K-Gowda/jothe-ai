@@ -1,4 +1,4 @@
-# Kova (temp name)
+# Jothe
 
 A small Python wrapper that runs Claude Code headless (`claude -p`) as an isolated agent
 with its own config, skills, and plugins, separate from your personal `~/.claude`.
@@ -13,20 +13,20 @@ HOME=$PWD/data/agent-home claude -p "your prompt"
 
 | File | Role |
 |---|---|
-| `kova_core.py` | Shared logic: install Claude, sessions, `ask()`, `run_turn()` (batch + steering) |
+| `jothe_core.py` | Shared logic: install Claude, sessions, `ask()`, `run_turn()` (batch + steering) |
 | `run_claude.py` | Run one prompt directly, no queue |
-| `db.py` | SQLite inbox (`events`) and `outbox` in `data/kova.db` |
+| `db.py` | SQLite inbox (`events`) and `outbox` in `data/jothe.db` |
 | `enqueue.py` | Add a message to the inbox |
 | `worker.py` | Loop forever: claim pending events, run Claude, put the reply in the outbox |
 | `console.py` | The cli channel's sender: watch the outbox and print replies |
 | `telegram.py` | Telegram source + sender: bot messages in, outbox replies out |
-| `mcp_server.py` | MCP server giving Claude Kova's own tools: timers, schedules, `send_message` |
+| `mcp_server.py` | MCP server giving Claude Jothe's own tools: timers, schedules, `send_message` |
 | `cron.py` | Small 5-field cron parser (stdlib) for schedules |
 | `memory.py` | Long-term memory: loads `data/memory/` into every run, size limits, index rule, git |
 | `history.py` | Daily conversation log in `data/history/`, secrets masked |
 | `dream.py` | Nightly dream: consolidates memory from everything handled since the last one |
 | `commit.py` | Hourly memory commit with an agent-written message |
-| `data/agent-home/.claude/CLAUDE.md` | Kova's rules: who it is, how to keep memory |
+| `data/agent-home/.claude/CLAUDE.md` | Jothe's rules: who it is, how to keep memory |
 | `data/agent-home/.claude/skills/dreaming/` | The dreaming skill |
 
 ## Inbox, worker, outbox
@@ -89,7 +89,7 @@ batch:     [msg1, msg2, msg3] ──▶ start claude ──▶ reply
 steering:  msg1 ──▶ start claude ──▶ working... ◀── msg2 ──▶ adjusts ──▶ reply
 ```
 
-Kova is a personal assistant, so all chat messages are yours and a burst is one thought.
+Jothe is a personal assistant, so all chat messages are yours and a burst is one thought.
 
 - **Batch**: chat messages already pending when a run starts are joined into one prompt
   ("The user sent several messages. Answer them together: ...").
@@ -105,9 +105,9 @@ Kova is a personal assistant, so all chat messages are yours and a burst is one 
 Inspect the queue:
 
 ```bash
-sqlite3 -box data/kova.db \
+sqlite3 -box data/jothe.db \
   "select id, source, status, batch_id, substr(message,1,40) msg from events order by id desc limit 20"
-sqlite3 -box data/kova.db \
+sqlite3 -box data/jothe.db \
   "select id, channel, status, batch_id, substr(text,1,40) text from outbox order by id desc limit 20"
 ```
 
@@ -146,7 +146,7 @@ Telegram ◀──sendMessage── sender loop ◀── outbox (channel='teleg
 ### Behaviour
 
 - Only `TELEGRAM_ALLOWED_CHAT_ID` is served. Anyone can find a bot by its username, and
-  Kova has tool access to your machine.
+  Jothe has tool access to your machine.
 - Long polling: `getUpdates` waits up to 25s for new messages, so replies are near-instant
   without spamming the API. The last update id is saved in `data/telegram_offset`, so a
   restart doesn't re-enqueue messages.
@@ -165,8 +165,8 @@ worker, every tick: due timers ──▶ events (kind='timer') ──▶ normal 
 ```
 
 Every run, the worker starts claude with `--mcp-config` pointing at `mcp_server.py` and
-`--allowedTools mcp__kova` (pre-approved, since `-p` can't ask). Claude launches the
-server itself; `KOVA_BATCH_ID` in its env tells it which run (and so which channel) it serves.
+`--allowedTools mcp__jothe` (pre-approved, since `-p` can't ask). Claude launches the
+server itself; `JOTHE_BATCH_ID` in its env tells it which run (and so which channel) it serves.
 
 | Tool | What it does |
 |---|---|
@@ -188,7 +188,7 @@ Just ask in chat: "remind me in 20 min to stretch", "every weekday at 9 send me 
   mistakes come back as `isError: true` results so Claude can fix the call.
 
 ```bash
-sqlite3 -header -column data/kova.db \
+sqlite3 -header -column data/jothe.db \
   "SELECT id, kind, cron, model, status, datetime(next_fire_at,'localtime') AS next, channel, prompt FROM timers"
 ```
 
@@ -221,11 +221,11 @@ its own git repo instead (see "Version history").
 prompt, resumed sessions included, so the index is always current. Nodes are not loaded:
 the index is a table of contents. Claude Code loads `CLAUDE.md` (the rules) itself.
 Claude Code's own auto-memory is off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in
-`kova_core.agent_env`), so there's no second memory system.
+`jothe_core.agent_env`), so there's no second memory system.
 
 ### 2. Writing during a conversation
 
-No harness code. `CLAUDE.md` tells Kova to save during the turn: standing orders as a line
+No harness code. `CLAUDE.md` tells Jothe to save during the turn: standing orders as a line
 in `instructions.md`, everything else as a node plus its index line. Permissions: read/write
 on `data/memory/**`, read-only on `data/history/**`, and its own `CLAUDE.md` can't be edited.
 
@@ -237,12 +237,12 @@ missing line from the node's `description:`) and logs size-limit problems.
 Catches what wasn't saved during the day and keeps memory tidy (`dream.py` + the
 `dreaming` skill in `data/agent-home/.claude/skills/`).
 
-1. The worker keeps a system schedule `/dream` at `0 3 * * *` (local). Kova can see it
+1. The worker keeps a system schedule `/dream` at `0 3 * * *` (local). Jothe can see it
    but not cancel it. Asleep at 3am → runs once on wake.
 2. A fresh opus session (no chat context, global conversation untouched) is told to use the
    dreaming skill for everything handled since `data/last-dream`.
 3. The skill calls the `handled_since` MCP tool: runs from `events` + `outbox`, marking which
-   messages were the person and which were timers. Kova's replies are context, not facts.
+   messages were the person and which were timers. Jothe's replies are context, not facts.
 4. Small edits only: leave, edit a line, remove a line, add to a node, or new node + index
    line. Standing orders go to `instructions.md`. Newer beats older.
 5. The harness checks sizes. Over the limit → it resumes the same dream session with a
@@ -257,21 +257,21 @@ Scheduled dreams store their summary in the outbox on channel `none` (kept, not 
 
 `history.py` appends every chat/timer run to `data/history/YYYY-MM-DD.md`: messages only,
 no tool calls, secrets masked as `***` (values of `*TOKEN*`/`*KEY*`/`*SECRET*`/`*PASSWORD*`
-env vars, plus common token and `password: …` patterns). Kova greps it when you mention
+env vars, plus common token and `password: …` patterns). Jothe greps it when you mention
 something it doesn't remember; it can't edit it.
 
 ### 5. Version history
 
 `data/memory/` is a git repo. The worker keeps a system schedule `/commit` every hour:
 if memory changed, a fresh sonnet session reviews the diff and writes the commit message,
-and the harness commits (Kova has no git/Bash permission, so it can't rewrite history).
+and the harness commits (Jothe has no git/Bash permission, so it can't rewrite history).
 If the repo has an `origin` remote, it's pushed.
 
 ```bash
 git -C data/memory log -p           # every memory change
 git -C data/memory revert <sha>     # undo one
 # optional backup: a separate PRIVATE repo
-gh repo create kova-memory --private && git -C data/memory remote add origin git@github.com:<you>/kova-memory.git
+gh repo create jothe-memory --private && git -C data/memory remote add origin git@github.com:<you>/jothe-memory.git
 ```
 
 ### Inspect

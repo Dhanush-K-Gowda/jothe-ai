@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Dreaming: a separate run that reviews everything Kova handled since the last dream
+Dreaming: a separate run that reviews everything Jothe handled since the last dream
 and updates data/memory/ to match. The strategy lives in the dreaming skill
 (data/agent-home/.claude/skills/dreaming/SKILL.md); this file only starts the run.
 
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 import db
 import memory
-from kova_core import DATA_DIR, log, run_task
+from jothe_core import DATA_DIR, log, run_task
 
 DREAM_CRON = "0 3 * * *"          # every night at 03:00 local; missed (asleep) -> runs on wake
 DREAM_MODEL = "opus"              # deciding what's worth remembering is the careful part

@@ -21,7 +21,7 @@ import sys
 
 import db
 import memory
-from kova_core import log, run_task
+from jothe_core import log, run_task
 
 COMMIT_CRON = "0 * * * *"        # hourly, on the hour
 COMMIT_MODEL = "sonnet"          # writing a commit message is easy

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kova console: the cli channel's "sender". Keeps watching the outbox and prints
+Jothe console: the cli channel's "sender". Keeps watching the outbox and prints
 replies as they arrive, together with the message(s) that produced them.
 
 Integrations (telegram, slack...) will each have a sender like this that picks up
@@ -41,7 +41,7 @@ def render(conn, row) -> None:
     print(f"{DIM}── {local} · run {row['batch_id'] or '-'} · outbox #{row['id']} ──{RESET}")
     for e in events:
         print(f"{CYAN}{BOLD}you{RESET}{DIM} #{e['id']}{RESET}  {e['message']}")
-    print(f"{GREEN}{BOLD}kova{RESET}  {row['text']}")
+    print(f"{GREEN}{BOLD}jothe{RESET}  {row['text']}")
     print(flush=True)
 
 
@@ -55,7 +55,7 @@ def drain(conn, channel: str, peek: bool) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Watch the Kova outbox and print replies.")
+    parser = argparse.ArgumentParser(description="Watch the Jothe outbox and print replies.")
     parser.add_argument("--channel", default="cli", help="Channel to read (default: cli)")
     parser.add_argument("--once", action="store_true", help="Print pending replies and exit")
     parser.add_argument("--peek", action="store_true", help="With --once: don't mark as sent")
@@ -69,7 +69,7 @@ def main() -> int:
             print(f"No pending replies for channel '{args.channel}'", file=sys.stderr)
         return 0
 
-    print(f"{DIM}Kova console · watching outbox for '{args.channel}' · Ctrl-C to stop{RESET}\n",
+    print(f"{DIM}Jothe console · watching outbox for '{args.channel}' · Ctrl-C to stop{RESET}\n",
           flush=True)
     try:
         while True:

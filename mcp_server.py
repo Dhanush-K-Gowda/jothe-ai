@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kova MCP server: gives Claude Code extra tools that talk to Kova's database.
+Jothe MCP server: gives Claude Code extra tools that talk to Jothe's database.
 
     claude code ──stdin──▶ {"jsonrpc":"2.0","id":3,"method":"tools/call",
                              "params":{"name":"set_followup","arguments":{"in_minutes":20,...}}}
@@ -15,7 +15,7 @@ MCP over stdio is just JSON-RPC 2.0, one JSON object per line. A server needs to
 stdout is the protocol channel: NEVER print anything else there (logs go to stderr).
 
 Claude Code starts this process itself (worker passes --mcp-config), one per run.
-KOVA_BATCH_ID in the env tells us which run we belong to, so we know the channel
+JOTHE_BATCH_ID in the env tells us which run we belong to, so we know the channel
 (telegram/cli) replies and timers should go to.
 
 Tools: send_message, set_followup, create_schedule, list_timers, cancel_timer.
@@ -31,11 +31,11 @@ from datetime import datetime, timedelta
 
 import db
 from cron import Cron, CronError
-from kova_core import DEFAULT_MODEL, log
+from jothe_core import DEFAULT_MODEL, log
 
-SERVER_INFO = {"name": "kova", "version": "0.1.0"}
+SERVER_INFO = {"name": "jothe", "version": "0.1.0"}
 DEFAULT_PROTOCOL = "2025-06-18"
-BATCH_ID = os.environ.get("KOVA_BATCH_ID") or None
+BATCH_ID = os.environ.get("JOTHE_BATCH_ID") or None
 SHOW_FMT = "%a %d %b %H:%M"   # Thu 26 Nov 20:56
 MODELS = ["haiku", "sonnet", "opus"]
 MODEL_PROP = {"type": "string", "enum": MODELS,
@@ -58,7 +58,7 @@ _conn = None
 
 
 def current_channel() -> str:
-    return db.channel_of_batch(conn(), BATCH_ID) or os.environ.get("KOVA_CHANNEL", "cli")
+    return db.channel_of_batch(conn(), BATCH_ID) or os.environ.get("JOTHE_CHANNEL", "cli")
 
 
 def show(local: datetime) -> str:
@@ -133,7 +133,7 @@ def list_timers() -> str:
 def cancel_timer(timer_id: int) -> str:
     row = conn().execute("SELECT prompt FROM timers WHERE id = ?", (int(timer_id),)).fetchone()
     if row and db.is_system(row["prompt"]):
-        raise ToolError(f"timer #{timer_id} is Kova's own schedule ({row['prompt']}); "
+        raise ToolError(f"timer #{timer_id} is Jothe's own schedule ({row['prompt']}); "
                         "only the person can change it")
     if not db.cancel_timer(conn(), int(timer_id)):
         raise ToolError(f"no active timer #{timer_id} (see list_timers)")
@@ -161,7 +161,7 @@ def handled_since(since: str, limit: int = 40) -> str:
         reply = r["reply"]
         if len(reply) > REPLY_LIMIT:
             reply = reply[:REPLY_LIMIT] + " …[trimmed]"
-        out.append("  kova: " + (reply.replace("\n", "\n    ") or "(no reply stored)"))
+        out.append("  jothe: " + (reply.replace("\n", "\n    ") or "(no reply stored)"))
     if len(runs) == int(limit):
         out.append(f"(limit reached: call again with since='{runs[-1]['finished_at']}')")
     return "\n".join(out)
@@ -205,8 +205,8 @@ def tool_specs() -> list[dict]:
          "description": "List active follow-ups and schedules with their ids and next run.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "handled_since",
-         "description": "For dreaming: every run Kova finished after `since` (UTC), oldest "
-                        "first: what the person said (or which timer fired) and Kova's reply. "
+         "description": "For dreaming: every run Jothe finished after `since` (UTC), oldest "
+                        "first: what the person said (or which timer fired) and Jothe's reply. "
                         "Pages by `limit` runs.",
          "inputSchema": {"type": "object", "properties": {
              "since": {"type": "string", "description": "UTC 'YYYY-MM-DD HH:MM:SS'"},

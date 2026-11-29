@@ -1,5 +1,5 @@
 """
-Kova core: install Claude Code if missing and run prompts as an isolated agent
+Jothe core: install Claude Code if missing and run prompts as an isolated agent
 with one global, auto-resuming conversation.
 
 Used by run_claude.py (direct CLI) and worker.py (queue worker).
@@ -87,7 +87,7 @@ def agent_env(home: str) -> dict:
 
 def log(msg: str) -> None:
     # Log to stderr so stdout stays clean for Claude's answer.
-    print(f"[kova] {msg}", file=sys.stderr, flush=True)
+    print(f"[jothe] {msg}", file=sys.stderr, flush=True)
 
 
 # ---------- install ----------
@@ -319,18 +319,18 @@ MCP_SERVER = os.path.join(BASE_DIR, "mcp_server.py")
 
 def mcp_args(batch_id: str | None) -> list[str]:
     """
-    Give claude Kova's own tools (timers, send_message) via mcp_server.py.
-    Claude starts the server itself; KOVA_BATCH_ID tells it which run it serves.
+    Give claude Jothe's own tools (timers, send_message) via mcp_server.py.
+    Claude starts the server itself; JOTHE_BATCH_ID tells it which run it serves.
     --allowedTools pre-approves every tool of that server (-p can't ask), plus
     reading/writing data/memory/ and nothing else on disk.
     """
-    config = {"mcpServers": {"kova": {
+    config = {"mcpServers": {"jothe": {
         "command": sys.executable,
         "args": [MCP_SERVER],
-        "env": {"KOVA_BATCH_ID": batch_id or ""},
+        "env": {"JOTHE_BATCH_ID": batch_id or ""},
     }}}
     return ["--mcp-config", json.dumps(config),
-            "--allowedTools", "mcp__kova", *memory.allowed_tools(),
+            "--allowedTools", "mcp__jothe", *memory.allowed_tools(),
             "--disallowedTools", *memory.disallowed_tools()]
 
 
@@ -447,7 +447,7 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
 
     messages:       messages already pending when the run starts (batch)
     more_messages:  callable returning NEW messages that arrived meanwhile (steering)
-    batch_id:       the run id, handed to the Kova MCP server (timers, send_message)
+    batch_id:       the run id, handed to the Jothe MCP server (timers, send_message)
 
     Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run]}.
     """
@@ -483,7 +483,7 @@ def run_task(prompt: str, model: str = DEFAULT_MODEL, batch_id: str | None = Non
     """
     A one-off job OUTSIDE the global conversation (e.g. dreaming): fresh session,
     no chat context, no steering, and session.json / history.jsonl are not touched.
-    Memory + Kova's tools are still available. Returns like run_turn.
+    Memory + Jothe's tools are still available. Returns like run_turn.
     resume_id: continue that task's own session (e.g. a dream's size cleanup).
     """
     claude = ensure_claude()

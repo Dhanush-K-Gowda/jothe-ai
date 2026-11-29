@@ -1,5 +1,5 @@
 """
-Kova's long-term memory: plain markdown files Claude Code reads and edits with its
+Jothe's long-term memory: plain markdown files Claude Code reads and edits with its
 normal tools. The harness never stores, embeds or retrieves anything itself. Its jobs:
 create the files, load them, check their size, enforce the index, and version them.
 
@@ -10,7 +10,7 @@ create the files, load them, check their size, enforce the index, and version th
 
     searched with grep       ── data/history/YYYY-MM-DD.md    every exchange (read-only)
 
-    short-term               ── Claude session resumed if idle < 60 min (kova_core)
+    short-term               ── Claude session resumed if idle < 60 min (jothe_core)
                              ── last N exchanges as text in a new session
 
 How to keep memory (what to save, formats, the index rule) is in the agent's
@@ -19,7 +19,7 @@ CLAUDE.md (data/agent-home/.claude/CLAUDE.md), which Claude Code loads itself.
 data/memory/ is its own git repo: commit.py commits it hourly with an agent-written
 message, so every memory change can be seen and undone.
 
-Stdlib only, and no kova_core import (kova_core imports this).
+Stdlib only, and no jothe_core import (jothe_core imports this).
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ LINK_RE = re.compile(r"\(nodes/([A-Za-z0-9_-]+)\.md\)")
 
 
 def _log(msg: str) -> None:
-    print(f"[kova] {msg}", file=sys.stderr, flush=True)
+    print(f"[jothe] {msg}", file=sys.stderr, flush=True)
 
 
 def _read(path: str) -> str:

@@ -7,7 +7,7 @@ Secret values are replaced with *** before anything is written.
 
     ## 14:10 · telegram · run 1d29ca96
     **person:** I moved to Mysore last week
-    **kova:** Congrats on the move!
+    **jothe:** Congrats on the move!
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def log(messages: list[str], reply: str, source: str, batch_id: str | None,
     who = "person" if kind == "chat" else kind      # timers are not the person
     lines = [f"## {now.strftime('%H:%M')} · {source} · run {batch_id or '-'}"]
     lines += [f"**{who}:** {mask(m)}" for m in messages]
-    lines.append(f"**kova:** {mask(reply)}")
+    lines.append(f"**jothe:** {mask(reply)}")
     new_file = not os.path.exists(path)
     with open(path, "a") as f:
         if new_file:

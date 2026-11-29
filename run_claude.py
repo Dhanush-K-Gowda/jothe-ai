@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Run one prompt through the Kova agent directly (no queue).
+Run one prompt through the Jothe agent directly (no queue).
 
 Usage:
     python3 run_claude.py "explain this repo"
@@ -13,7 +13,7 @@ Usage:
 import argparse
 import sys
 
-from kova_core import AGENT_HOME, DEFAULT_MODEL, ask
+from jothe_core import AGENT_HOME, DEFAULT_MODEL, ask
 
 
 def get_prompt(args: argparse.Namespace) -> str:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Add an event to Kova's queue. The worker picks it up.
+Add an event to Jothe's queue. The worker picks it up.
 
 Usage:
     python3 enqueue.py "summarize today's logs"
@@ -16,7 +16,7 @@ import db
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Add an event to the Kova queue.")
+    parser = argparse.ArgumentParser(description="Add an event to the Jothe queue.")
     parser.add_argument("message", help="Prompt for the agent")
     parser.add_argument("--source", default="cli", help="Event source (default: cli)")
     parser.add_argument("--model", default=None, help="Model override (default: worker's default)")

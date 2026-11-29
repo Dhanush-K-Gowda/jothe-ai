@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kova worker: loops forever, picks pending events from data/kova.db, runs them
+Jothe worker: loops forever, picks pending events from data/jothe.db, runs them
 through Claude, and writes the reply back.
 
     batch:     [msg1, msg2, msg3] -> start claude -> reply
@@ -33,7 +33,7 @@ import db
 import dream
 import history
 import memory
-from kova_core import DEFAULT_MODEL, ensure_claude, log, run_turn
+from jothe_core import DEFAULT_MODEL, ensure_claude, log, run_turn
 
 IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
 

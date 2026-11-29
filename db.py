@@ -1,5 +1,5 @@
 """
-SQLite inbox/outbox for Kova.
+SQLite inbox/outbox for Jothe.
 
     events (inbox)  --worker-->  claude  --worker-->  outbox  --sender-->  channel
 
@@ -28,9 +28,10 @@ import uuid
 from datetime import datetime, timezone
 
 from cron import Cron
-from kova_core import DATA_DIR
+from jothe_core import DATA_DIR
 
-DB_PATH = os.path.join(DATA_DIR, "kova.db")
+DB_PATH = os.path.join(DATA_DIR, "jothe.db")
+OLD_DB_PATH = os.path.join(DATA_DIR, "kova.db")   # the project's earlier name
 MAX_ATTEMPTS = 3
 
 SCHEMA = """
@@ -75,7 +76,7 @@ CREATE TABLE IF NOT EXISTS timers (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     kind          TEXT    NOT NULL CHECK (kind IN ('once', 'cron')),  -- followup | schedule
     cron          TEXT,                             -- 5-field cron, local time (kind='cron')
-    prompt        TEXT    NOT NULL,                 -- what Kova should do when it fires
+    prompt        TEXT    NOT NULL,                 -- what Jothe should do when it fires
     channel       TEXT    NOT NULL,                 -- where the reply goes (who set it)
     model         TEXT,                             -- which model runs it; NULL = worker default
     next_fire_at  TEXT    NOT NULL,                 -- UTC
@@ -91,8 +92,17 @@ CREATE INDEX IF NOT EXISTS idx_timers_status_fire ON timers (status, next_fire_a
 """
 
 
+def _rename_old_db() -> None:
+    """One-time move kova.db -> jothe.db (with its WAL/SHM files), keeping all history."""
+    if os.path.exists(OLD_DB_PATH) and not os.path.exists(DB_PATH):
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(OLD_DB_PATH + suffix):
+                os.rename(OLD_DB_PATH + suffix, DB_PATH + suffix)
+
+
 def connect() -> sqlite3.Connection:
     os.makedirs(DATA_DIR, exist_ok=True)
+    _rename_old_db()
     # isolation_level=None: we manage transactions explicitly with BEGIN/COMMIT.
     conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=10)
     conn.row_factory = sqlite3.Row          # rows behave like dicts: row["message"]
@@ -143,7 +153,7 @@ def enqueue(conn: sqlite3.Connection, message: str, source: str = "cli",
 
 
 def processing_events(conn: sqlite3.Connection, source: str) -> list[sqlite3.Row]:
-    """Messages from this source Kova is working on right now (for 👀 ack and 'typing...')."""
+    """Messages from this source Jothe is working on right now (for 👀 ack and 'typing...')."""
     return conn.execute(
         "SELECT * FROM events WHERE status = 'processing' AND source = ? ORDER BY id", (source,)
     ).fetchall()
@@ -385,7 +395,7 @@ def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
 
 
 def is_system(prompt: str) -> bool:
-    """Timers whose prompt is a harness command ('/dream') belong to Kova, not the agent."""
+    """Timers whose prompt is a harness command ('/dream') belong to Jothe, not the agent."""
     return prompt.startswith("/")
 
 
