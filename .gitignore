@@ -9,6 +9,7 @@ __pycache__/
 # Runtime data: queue DB, session pointer, chat history
 data/*
 !data/agent-home/
+# data/memory (its own git repo) and data/history are personal: never in this repo.
 
 # Agent home: ignore everything Claude writes (account, transcripts, caches, plugin installs)...
 data/agent-home/*

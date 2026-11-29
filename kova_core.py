@@ -24,6 +24,8 @@ import threading
 import time
 import urllib.request
 
+import memory
+
 INSTALL_URL = "https://claude.ai/install.sh"
 # The native installer puts the binary here; it may not be on PATH yet
 # in the current process right after installing.
@@ -72,6 +74,15 @@ DEFAULT_MODEL = "sonnet"
 RESUME_WINDOW_SECS = 60 * 60   # resume if last message was within this window
 CONTEXT_PAIRS = 10             # prompt/reply pairs carried into a new session
 MAX_REPLY_CHARS = 1500         # trim long replies in carried context
+
+
+def agent_env(home: str) -> dict:
+    """
+    Environment for every claude run: the isolated HOME, and Claude Code's own
+    auto-memory OFF, so data/memory is the only memory system (no second one
+    quietly growing under agent-home/.claude/projects/*/memory).
+    """
+    return {**os.environ, "HOME": home, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 def log(msg: str) -> None:
@@ -270,7 +281,7 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
     # Same as: HOME=<agent-home> claude -p "..."
     # Claude reads ~/.claude from $HOME, so the agent gets its own isolated user config.
     # cwd is left alone, so it still works on the directory you ran it from.
-    env = {**os.environ, "HOME": home}
+    env = agent_env(home)
     cwd = os.getcwd()
 
     resume_id = pick_session(model, cwd, force_new)
@@ -310,14 +321,17 @@ def mcp_args(batch_id: str | None) -> list[str]:
     """
     Give claude Kova's own tools (timers, send_message) via mcp_server.py.
     Claude starts the server itself; KOVA_BATCH_ID tells it which run it serves.
-    --allowedTools mcp__kova pre-approves every tool of that server (-p can't ask).
+    --allowedTools pre-approves every tool of that server (-p can't ask), plus
+    reading/writing data/memory/ and nothing else on disk.
     """
     config = {"mcpServers": {"kova": {
         "command": sys.executable,
         "args": [MCP_SERVER],
         "env": {"KOVA_BATCH_ID": batch_id or ""},
     }}}
-    return ["--mcp-config", json.dumps(config), "--allowedTools", "mcp__kova"]
+    return ["--mcp-config", json.dumps(config),
+            "--allowedTools", "mcp__kova", *memory.allowed_tools(),
+            "--disallowedTools", *memory.disallowed_tools()]
 
 
 def build_prompt(messages: list[str]) -> str:
@@ -341,7 +355,8 @@ def _pump(stream, q: queue.Queue) -> None:
 
 
 def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str | None,
-                 more_messages, steered: list[str], extra: list[str]) -> dict:
+                 more_messages, steered: list[str], extra: list[str],
+                 seed_context: bool = True) -> dict:
     """
     One claude process for one turn.
 
@@ -355,13 +370,17 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
     """
     cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
            "--verbose", "--model", model]
+    # Memory (instructions + current index) on EVERY run, resumed or not, so the
+    # index Claude sees is always fresh. Chat context only when starting a new session.
+    system = [memory.system_prompt()]
     if resume_id:
         cmd += ["--resume", resume_id]
-    else:
+    elif seed_context:
         context = build_context()
         if context:
             log(f"Seeding new session with last {len(recent_history(CONTEXT_PAIRS))} exchanges")
-            cmd += ["--append-system-prompt", context]
+            system.append(context)
+    cmd += ["--append-system-prompt", "\n\n".join(system)]
     cmd += extra
 
     proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -436,7 +455,7 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
     os.makedirs(DATA_DIR, exist_ok=True)
     home = os.path.abspath(home)
     os.makedirs(home, exist_ok=True)
-    env = {**os.environ, "HOME": home}
+    env = agent_env(home)
     cwd = os.getcwd()
 
     prompt = build_prompt(messages)
@@ -457,3 +476,19 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
         # One history entry per run: everything the user said, and the reply.
         append_history(res["session_id"], model, "\n".join(messages + steered), res["reply"])
     return res
+
+
+def run_task(prompt: str, model: str = DEFAULT_MODEL, batch_id: str | None = None,
+             home: str = AGENT_HOME, resume_id: str | None = None) -> dict:
+    """
+    A one-off job OUTSIDE the global conversation (e.g. dreaming): fresh session,
+    no chat context, no steering, and session.json / history.jsonl are not touched.
+    Memory + Kova's tools are still available. Returns like run_turn.
+    resume_id: continue that task's own session (e.g. a dream's size cleanup).
+    """
+    claude = ensure_claude()
+    home = os.path.abspath(home)
+    os.makedirs(home, exist_ok=True)
+    env = agent_env(home)
+    return _stream_once(claude, prompt, model, env, resume_id, lambda: [], [],
+                        mcp_args(batch_id), seed_context=False)
