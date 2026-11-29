@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""
+Kova worker: loops forever, picks pending events from data/kova.db, runs them
+through Claude, and writes the reply back.
+
+    batch:     [msg1, msg2, msg3] -> start claude -> reply
+    steering:  msg1 -> start claude -> working... <- msg2 -> adjusts -> reply
+
+- Batch: chat messages already pending when a run starts are joined into one prompt.
+- Steering: chat messages that arrive while Claude is working are written into the
+  running process (stream-json stdin), so it can change direction mid-task.
+- Every event in a run gets the same reply and the same batch_id.
+- Messages arriving after the run's first result wait for the next run.
+
+Usage:
+    source .envrc
+    python3 worker.py
+
+Stop with Ctrl-C. An event interrupted mid-run is reset to 'pending' on next start.
+Only run ONE worker for now (see db.reset_stuck).
+"""
+
+import signal
+import time
+
+import db
+from kova_core import DEFAULT_MODEL, ensure_claude, log, run_turn
+
+IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
+
+
+def run(conn, events) -> None:
+    batch_id = events[0]["batch_id"]
+    model = events[0]["model"] or DEFAULT_MODEL   # first event's model wins
+    ids = [e["id"] for e in events]
+    log(f"Run {batch_id}: events {ids}" + (" (batched)" if len(ids) > 1 else ""))
+
+    def more_messages() -> list[str]:
+        # Called by run_turn about once a second while Claude is working.
+        new = db.claim_more(conn, batch_id)
+        ids.extend(e["id"] for e in new)
+        return [e["message"] for e in new]
+
+    started = time.monotonic()
+    try:
+        result = run_turn([e["message"] for e in events], more_messages, model=model)
+    except Exception as e:  # never let one bad run kill the loop
+        result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    if result["ok"]:
+        out_ids = db.complete_run(conn, ids, batch_id, result["reply"], result["session_id"])
+        log(f"Run {batch_id} done: events {ids} in {time.monotonic() - started:.1f}s "
+            f"-> outbox {out_ids}")
+    else:
+        # The events shared one run, so they're retried together (next claim merges them again).
+        for i in ids:
+            status = db.fail(conn, i, result["error"])
+            log(f"Event #{i} error -> {status}: {result['error'][:200]}")
+
+
+def _on_sigterm(signum, frame):
+    # launchd/systemd/`kill` stop services with SIGTERM; treat it like Ctrl-C.
+    raise KeyboardInterrupt
+
+
+def main() -> None:
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    ensure_claude()  # install/check once at startup, not per event
+    conn = db.connect()
+
+    n = db.reset_stuck(conn)
+    if n:
+        log(f"Reset {n} interrupted event(s) back to pending")
+
+    log(f"Worker started, watching {db.DB_PATH}")
+    try:
+        while True:
+            events = db.claim_run(conn)
+            if not events:
+                time.sleep(IDLE_POLL_SECS)
+                continue
+            run(conn, events)
+    except KeyboardInterrupt:
+        log("Worker stopped")
+
+
+if __name__ == "__main__":
+    main()
