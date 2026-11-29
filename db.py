@@ -11,8 +11,12 @@ events lifecycle:
 outbox lifecycle:
     pending -> sent | failed
 
-Replies live only in the outbox. One run = one reply = one outbox row per channel,
-linked to its events by batch_id.
+Replies live only in the outbox. One run = one final reply = one outbox row per channel,
+linked to its events by batch_id (plus any send_message updates sent mid-run).
+
+timers lifecycle:
+    active -> done (once, after firing) | cancelled
+    active -> active (cron, next_fire_at moves forward)
 """
 
 from __future__ import annotations
@@ -21,7 +25,9 @@ import json
 import os
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 
+from cron import Cron
 from kova_core import DATA_DIR
 
 DB_PATH = os.path.join(DATA_DIR, "kova.db")
@@ -64,6 +70,24 @@ CREATE TABLE IF NOT EXISTS outbox (
 -- Senders ask "pending rows for my channel"; --wait asks "reply for this batch".
 CREATE INDEX IF NOT EXISTS idx_outbox_channel_status ON outbox (channel, status, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_batch ON outbox (batch_id);
+
+CREATE TABLE IF NOT EXISTS timers (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind          TEXT    NOT NULL CHECK (kind IN ('once', 'cron')),  -- followup | schedule
+    cron          TEXT,                             -- 5-field cron, local time (kind='cron')
+    prompt        TEXT    NOT NULL,                 -- what Kova should do when it fires
+    channel       TEXT    NOT NULL,                 -- where the reply goes (who set it)
+    model         TEXT,                             -- which model runs it; NULL = worker default
+    next_fire_at  TEXT    NOT NULL,                 -- UTC
+    status        TEXT    NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'done', 'cancelled')),
+    fire_count    INTEGER NOT NULL DEFAULT 0,
+    last_fired_at TEXT,
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))   -- UTC
+);
+
+-- The worker asks "active timers due now" every tick.
+CREATE INDEX IF NOT EXISTS idx_timers_status_fire ON timers (status, next_fire_at);
 """
 
 
@@ -118,11 +142,11 @@ def enqueue(conn: sqlite3.Connection, message: str, source: str = "cli",
     return cur.lastrowid
 
 
-def has_processing(conn: sqlite3.Connection, source: str) -> bool:
-    """Is Kova currently working on a message from this source? (for 'typing...')"""
+def processing_events(conn: sqlite3.Connection, source: str) -> list[sqlite3.Row]:
+    """Messages from this source Kova is working on right now (for 👀 ack and 'typing...')."""
     return conn.execute(
-        "SELECT 1 FROM events WHERE status = 'processing' AND source = ? LIMIT 1", (source,)
-    ).fetchone() is not None
+        "SELECT * FROM events WHERE status = 'processing' AND source = ? ORDER BY id", (source,)
+    ).fetchall()
 
 
 def _claim(conn: sqlite3.Connection, where: str, params: tuple, batch_id: str) -> list[sqlite3.Row]:
@@ -210,11 +234,18 @@ def complete_run(conn: sqlite3.Connection, ids: list[int], batch_id: str, reply:
 
 # ---------- outbox ----------
 
-def outbox_for_batch(conn: sqlite3.Connection, batch_id: str, channel: str) -> sqlite3.Row | None:
+def add_outbox(conn: sqlite3.Connection, channel: str, text: str, batch_id: str | None) -> int:
+    """A message sent mid-run (send_message tool), before the run's final reply."""
+    return conn.execute("INSERT INTO outbox (channel, text, batch_id) VALUES (?, ?, ?)",
+                        (channel, text, batch_id)).lastrowid
+
+
+def outbox_for_batch(conn: sqlite3.Connection, batch_id: str, channel: str) -> list[sqlite3.Row]:
+    """Everything a run sent to a channel: send_message updates first, final reply last."""
     return conn.execute(
-        "SELECT * FROM outbox WHERE batch_id = ? AND channel = ? ORDER BY id LIMIT 1",
+        "SELECT * FROM outbox WHERE batch_id = ? AND channel = ? ORDER BY id",
         (batch_id, channel),
-    ).fetchone()
+    ).fetchall()
 
 
 def pending_outbox(conn: sqlite3.Connection, channel: str) -> list[sqlite3.Row]:
@@ -264,6 +295,88 @@ def reset_stuck(conn: sqlite3.Connection) -> int:
     """
     cur = conn.execute("UPDATE events SET status = 'pending' WHERE status = 'processing'")
     return cur.rowcount
+
+
+# ---------- timers ----------
+
+TIME_FMT = "%Y-%m-%d %H:%M:%S"  # same shape as sqlite's datetime('now')
+
+
+def to_utc(local: datetime) -> str:
+    """Naive local datetime -> UTC string for the DB."""
+    return local.astimezone(timezone.utc).strftime(TIME_FMT)
+
+
+def to_local(utc: str) -> datetime:
+    """UTC string from the DB -> aware local datetime (for display)."""
+    return datetime.strptime(utc, TIME_FMT).replace(tzinfo=timezone.utc).astimezone()
+
+
+def channel_of_batch(conn: sqlite3.Connection, batch_id: str | None) -> str | None:
+    """The channel a run is talking to: the source of its latest event."""
+    row = conn.execute("SELECT source FROM events WHERE batch_id = ? ORDER BY id DESC LIMIT 1",
+                       (batch_id,)).fetchone()
+    return row["source"] if row else None
+
+
+def add_timer(conn: sqlite3.Connection, kind: str, prompt: str, channel: str,
+              fire_at: datetime, cron: str | None = None, model: str | None = None) -> int:
+    return conn.execute(
+        "INSERT INTO timers (kind, cron, prompt, channel, model, next_fire_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (kind, cron, prompt, channel, model, to_utc(fire_at)),
+    ).lastrowid
+
+
+def active_timers(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM timers WHERE status = 'active' ORDER BY next_fire_at, id").fetchall()
+
+
+def cancel_timer(conn: sqlite3.Connection, timer_id: int) -> bool:
+    cur = conn.execute("UPDATE timers SET status = 'cancelled' WHERE id = ? AND status = 'active'",
+                       (timer_id,))
+    return cur.rowcount == 1
+
+
+def _timer_message(t: sqlite3.Row) -> str:
+    if t["kind"] == "once":
+        head = f"[Timer #{t['id']} fired: a follow-up you set earlier. Act on it now.]"
+    else:
+        head = f"[Scheduled job #{t['id']} ({t['cron']}) fired. Do it now.]"
+    return f"{head}\n{t['prompt']}\n(Your reply is sent to the user on {t['channel']}.)"
+
+
+def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
+    """
+    Turn every due timer into an event (kind='timer'), in one transaction.
+    once -> done. cron -> next time AFTER NOW, so if the worker was down for a while,
+    missed runs collapse into a single catch-up run instead of a burst.
+    Returns [(timer_id, event_id)].
+    """
+    fired = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        due = conn.execute("SELECT * FROM timers WHERE status = 'active' "
+                           "AND next_fire_at <= datetime('now') ORDER BY next_fire_at, id").fetchall()
+        for t in due:
+            event_id = conn.execute(
+                "INSERT INTO events (source, message, kind, model, meta) VALUES (?, ?, 'timer', ?, ?)",
+                (t["channel"], _timer_message(t), t["model"], json.dumps({"timer_id": t["id"]})),
+            ).lastrowid
+            if t["kind"] == "once":
+                status, nxt = "done", t["next_fire_at"]
+            else:
+                status, nxt = "active", to_utc(Cron(t["cron"]).next_after(datetime.now()))
+            conn.execute(
+                "UPDATE timers SET status = ?, next_fire_at = ?, fire_count = fire_count + 1, "
+                "last_fired_at = datetime('now') WHERE id = ?", (status, nxt, t["id"]))
+            fired.append((t["id"], event_id))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return fired
 
 
 def get(conn: sqlite3.Connection, event_id: int) -> sqlite3.Row | None:

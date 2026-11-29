@@ -11,6 +11,8 @@ through Claude, and writes the reply back.
   running process (stream-json stdin), so it can change direction mid-task.
 - Every event in a run gets the same reply and the same batch_id.
 - Messages arriving after the run's first result wait for the next run.
+- Timers (set by Claude through mcp_server.py) are checked every tick; due ones
+  become events with kind='timer' and run alone.
 
 Usage:
     source .envrc
@@ -43,7 +45,8 @@ def run(conn, events) -> None:
 
     started = time.monotonic()
     try:
-        result = run_turn([e["message"] for e in events], more_messages, model=model)
+        result = run_turn([e["message"] for e in events], more_messages, model=model,
+                          batch_id=batch_id)
     except Exception as e:  # never let one bad run kill the loop
         result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
@@ -75,6 +78,10 @@ def main() -> None:
     log(f"Worker started, watching {db.DB_PATH}")
     try:
         while True:
+            # Due timers become ordinary events (kind='timer'), so they queue and run
+            # like messages. While a run is going, timers wait until it ends.
+            for timer_id, event_id in db.fire_due_timers(conn):
+                log(f"Timer #{timer_id} fired -> event #{event_id}")
             events = db.claim_run(conn)
             if not events:
                 time.sleep(IDLE_POLL_SECS)

@@ -8,7 +8,8 @@ Kova Telegram bridge: the telegram source AND the telegram sender, in one proces
 
 - Receiver: long-polls getUpdates and enqueues text messages from YOUR chat only.
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
-  message in that run) and marks them sent. Shows "typing..." while Kova works.
+  message in that run) and marks them sent. Reacts 👀 to a message once the worker
+  picks it up, and shows "typing..." while Kova works.
 
 Setup (see README): put TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID in .envrc.
 
@@ -36,6 +37,7 @@ LONG_POLL_SECS = 25         # getUpdates waits up to this long for new messages
 SEND_POLL_SECS = 1          # how often the sender checks the outbox
 TYPING_EVERY_SECS = 4       # Telegram's "typing..." lasts ~5s, so refresh before it fades
 MAX_MESSAGE_CHARS = 4096    # Telegram's limit per message
+ACK_EMOJI = "👀"            # reaction when the worker picks a message up (must be in Telegram's allowed list)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 ALLOWED_CHAT = os.environ.get("TELEGRAM_ALLOWED_CHAT_ID", "")
@@ -162,8 +164,8 @@ def reply_target(conn, batch_id: str | None) -> tuple[str, int | None]:
     """Reply to the last telegram message in the run; fall back to the allowed chat."""
     if batch_id:
         for e in reversed(db.events_for_batch(conn, batch_id)):
-            if e["source"] == SOURCE and e["meta"]:
-                meta = json.loads(e["meta"])
+            meta = json.loads(e["meta"]) if e["meta"] else {}
+            if e["source"] == SOURCE and "chat_id" in meta:   # timer events have no chat_id
                 return meta["chat_id"], meta.get("message_id")
     return ALLOWED_CHAT, None
 
@@ -178,10 +180,35 @@ def send_reply(conn, row) -> None:
         api("sendMessage", **params)
 
 
+def ack(busy: list, acked: set[int]) -> None:
+    """
+    React 👀 to each message the worker has picked up (batched or steered).
+    `acked` remembers which we've done; it only holds ids still processing, so it stays small.
+    After a restart we may react again to a still-running message - harmless, same reaction.
+    """
+    for e in busy:
+        meta = json.loads(e["meta"]) if e["meta"] else {}
+        if e["id"] in acked or "message_id" not in meta:  # timer events: nothing to react to
+            continue
+        try:
+            api("setMessageReaction", chat_id=meta["chat_id"], message_id=meta["message_id"],
+                reaction=[{"type": "emoji", "emoji": ACK_EMOJI}])
+        except TelegramError as err:
+            if not err.permanent:
+                continue  # network hiccup: try again next tick
+            log(f"Could not react to event #{e['id']}: {err}")  # e.g. message deleted: give up
+        acked.add(e["id"])
+    acked.intersection_update(e["id"] for e in busy)
+
+
 def sender(stop: threading.Event) -> None:
     conn = db.connect()
     last_typing = 0.0
+    acked: set[int] = set()
     while not stop.is_set():
+        busy = db.processing_events(conn, SOURCE)
+        ack(busy, acked)
+
         for row in db.pending_outbox(conn, SOURCE):
             try:
                 send_reply(conn, row)
@@ -196,7 +223,7 @@ def sender(stop: threading.Event) -> None:
                 break  # keep order: don't send newer replies before this one
 
         # "typing..." while the worker is busy with one of our messages.
-        if db.has_processing(conn, SOURCE) and time.monotonic() - last_typing > TYPING_EVERY_SECS:
+        if busy and time.monotonic() - last_typing > TYPING_EVERY_SECS:
             try:
                 api("sendChatAction", chat_id=ALLOWED_CHAT, action="typing")
             except TelegramError:

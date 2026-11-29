@@ -34,12 +34,14 @@ def main() -> int:
         row = db.get(conn, event_id)
         if row["status"] == "done":
             # The reply lives in the outbox, linked by the run's batch_id.
-            out = db.outbox_for_batch(conn, row["batch_id"], args.source)
-            if out is None:
+            # (send_message updates first, if Claude sent any, then the final reply)
+            rows = db.outbox_for_batch(conn, row["batch_id"], args.source)
+            if not rows:
                 print(f"Event #{event_id} done but no outbox reply found", file=sys.stderr)
                 return 1
-            print(out["text"])
-            db.mark_sent(conn, out["id"])  # we just delivered it to the terminal
+            for out in rows:
+                print(out["text"])
+                db.mark_sent(conn, out["id"])  # we just delivered it to the terminal
             return 0
         if row["status"] == "failed":
             print(f"Event #{event_id} failed: {row['error']}", file=sys.stderr)

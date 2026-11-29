@@ -27,8 +27,16 @@ DIM, BOLD, CYAN, GREEN, RESET = (
 )
 
 
+_shown_batches: set[str] = set()  # runs whose "you" lines we already printed
+
+
 def render(conn, row) -> None:
-    events = db.events_for_batch(conn, row["batch_id"]) if row["batch_id"] else []
+    # A run can send several rows (send_message updates + final reply): show the
+    # user's messages only above the first one.
+    batch = row["batch_id"]
+    events = db.events_for_batch(conn, batch) if batch and batch not in _shown_batches else []
+    if batch:
+        _shown_batches.add(batch)
     local = conn.execute("SELECT time(?, 'localtime')", (row["created_at"],)).fetchone()[0]
     print(f"{DIM}── {local} · run {row['batch_id'] or '-'} · outbox #{row['id']} ──{RESET}")
     for e in events:

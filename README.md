@@ -20,6 +20,8 @@ HOME=$PWD/data/agent-home claude -p "your prompt"
 | `worker.py` | Loop forever: claim pending events, run Claude, put the reply in the outbox |
 | `console.py` | The cli channel's sender: watch the outbox and print replies |
 | `telegram.py` | Telegram source + sender: bot messages in, outbox replies out |
+| `mcp_server.py` | MCP server giving Claude Kova's own tools: timers, schedules, `send_message` |
+| `cron.py` | Small 5-field cron parser (stdlib) for schedules |
 
 ## Inbox, worker, outbox
 
@@ -147,6 +149,42 @@ Telegram ◀──sendMessage── sender loop ◀── outbox (channel='teleg
 - Replies are sent as plain text, split at Telegram's 4096-char limit.
 - Send errors: network or 5xx errors are retried; 4xx errors mark the outbox row `failed`.
 - Text only for now. `/start` gets a greeting.
+- 👀 reaction on your message once the worker picks it up (batched or steered).
+
+## Tools: timers and schedules (MCP)
+
+```
+claude ──stdio JSON-RPC──▶ mcp_server.py ──▶ timers table / outbox
+worker, every tick: due timers ──▶ events (kind='timer') ──▶ normal run ──▶ outbox
+```
+
+Every run, the worker starts claude with `--mcp-config` pointing at `mcp_server.py` and
+`--allowedTools mcp__kova` (pre-approved, since `-p` can't ask). Claude launches the
+server itself; `KOVA_BATCH_ID` in its env tells it which run (and so which channel) it serves.
+
+| Tool | What it does |
+|---|---|
+| `send_message(text)` | Outbox row right now: progress updates mid-run ("on it…") |
+| `set_followup(note, in_minutes \| at, model?)` | One-shot timer. `at` = local `YYYY-MM-DD HH:MM` |
+| `create_schedule(cron, prompt, model?)` | Repeating job, 5-field cron in local time (`0 9 * * 1-5`) |
+| `list_timers()` | Active timers with ids and next run |
+| `cancel_timer(timer_id)` | Stop one |
+
+Just ask in chat: "remind me in 20 min to stretch", "every weekday at 9 send me a plan for the day".
+
+- When a timer fires, the worker turns it into an event with `kind='timer'` and
+  `source` = the channel that set it, so the reply goes back there, and `model` = the
+  timer's model (NULL = default sonnet).
+- `once` timers become `done`; `cron` ones move `next_fire_at` forward. Times are stored in UTC.
+- Timers only fire between runs (a long run delays them) and only while the worker runs.
+  If the worker was down, a missed schedule runs once on restart, not once per missed slot.
+- The server is hand-rolled JSON-RPC: `initialize`, `tools/list`, `tools/call`. Tool
+  mistakes come back as `isError: true` results so Claude can fix the call.
+
+```bash
+sqlite3 -header -column data/kova.db \
+  "SELECT id, kind, cron, model, status, datetime(next_fire_at,'localtime') AS next, channel, prompt FROM timers"
+```
 
 ## What `run_claude.py` does
 

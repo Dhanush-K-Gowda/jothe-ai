@@ -303,6 +303,21 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
 # ---------- streaming turn: batch + steering ----------
 
 POLL_SECS = 1.0  # how often to check for new messages while a turn is running
+MCP_SERVER = os.path.join(BASE_DIR, "mcp_server.py")
+
+
+def mcp_args(batch_id: str | None) -> list[str]:
+    """
+    Give claude Kova's own tools (timers, send_message) via mcp_server.py.
+    Claude starts the server itself; KOVA_BATCH_ID tells it which run it serves.
+    --allowedTools mcp__kova pre-approves every tool of that server (-p can't ask).
+    """
+    config = {"mcpServers": {"kova": {
+        "command": sys.executable,
+        "args": [MCP_SERVER],
+        "env": {"KOVA_BATCH_ID": batch_id or ""},
+    }}}
+    return ["--mcp-config", json.dumps(config), "--allowedTools", "mcp__kova"]
 
 
 def build_prompt(messages: list[str]) -> str:
@@ -326,7 +341,7 @@ def _pump(stream, q: queue.Queue) -> None:
 
 
 def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str | None,
-                 more_messages, steered: list[str]) -> dict:
+                 more_messages, steered: list[str], extra: list[str]) -> dict:
     """
     One claude process for one turn.
 
@@ -347,6 +362,7 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
         if context:
             log(f"Seeding new session with last {len(recent_history(CONTEXT_PAIRS))} exchanges")
             cmd += ["--append-system-prompt", context]
+    cmd += extra
 
     proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -406,12 +422,13 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
 
 
 def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT_MODEL,
-             home: str = AGENT_HOME) -> dict:
+             home: str = AGENT_HOME, batch_id: str | None = None) -> dict:
     """
     Run one turn for a batch of messages, accepting steering messages mid-run.
 
     messages:       messages already pending when the run starts (batch)
     more_messages:  callable returning NEW messages that arrived meanwhile (steering)
+    batch_id:       the run id, handed to the Kova MCP server (timers, send_message)
 
     Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run]}.
     """
@@ -425,13 +442,14 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
     prompt = build_prompt(messages)
     steered: list[str] = []
     resume_id = pick_session(model, cwd, force_new=False)
-    res = _stream_once(claude, prompt, model, env, resume_id, more_messages, steered)
+    extra = mcp_args(batch_id)
+    res = _stream_once(claude, prompt, model, env, resume_id, more_messages, steered, extra)
 
     if not res["ok"] and resume_id and not steered:
         # e.g. session file was deleted; retry once as a fresh, context-seeded session.
         # (Not if we already steered: those messages were consumed by the failed run.)
         log(f"Resume failed ({res['error'][:120]}), starting a new session instead")
-        res = _stream_once(claude, prompt, model, env, None, more_messages, steered)
+        res = _stream_once(claude, prompt, model, env, None, more_messages, steered, extra)
 
     res["steered"] = steered
     if res["ok"] and res["session_id"]:
