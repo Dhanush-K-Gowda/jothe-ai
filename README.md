@@ -12,6 +12,8 @@ It lives on your machine, talks to you over Telegram, remembers what matters, an
 
 *Jothe* (ಜೊತೆ) is Kannada for "with you".
 
+**[jothe.dhanushk.online](https://jothe.dhanushk.online)**
+
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none-2ea44f)
 ![Runs on](https://img.shields.io/badge/runs%20on-Claude%20Code-D97757)
