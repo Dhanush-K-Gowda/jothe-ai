@@ -1,0 +1,10 @@
+# Nothing personal or secret goes into an image: tokens come in as env vars at run
+# time, data/ is mounted. Anything COPY'd into a layer stays in the image forever.
+.envrc
+.env
+data/
+.git/
+assets/
+__pycache__/
+*.pyc
+.DS_Store

@@ -30,10 +30,10 @@ import urllib.request
 
 import db
 import dream
-from jothe_core import DATA_DIR, log
+from jothe_core import STATE_DIR, log
 
 SOURCE = "telegram"
-OFFSET_FILE = os.path.join(DATA_DIR, "telegram_offset")
+OFFSET_FILE = os.path.join(STATE_DIR, "telegram_offset")
 LONG_POLL_SECS = 25         # getUpdates waits up to this long for new messages
 SEND_POLL_SECS = 1          # how often the sender checks the outbox
 TYPING_EVERY_SECS = 4       # Telegram's "typing..." lasts ~5s, so refresh before it fades

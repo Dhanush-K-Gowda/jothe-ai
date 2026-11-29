@@ -28,9 +28,9 @@ import uuid
 from datetime import datetime, timezone
 
 from cron import Cron
-from jothe_core import DATA_DIR
+from jothe_core import DATA_DIR, STATE_DIR
 
-DB_PATH = os.path.join(DATA_DIR, "jothe.db")
+DB_PATH = os.path.join(STATE_DIR, "jothe.db")
 OLD_DB_PATH = os.path.join(DATA_DIR, "kova.db")   # the project's earlier name
 MAX_ATTEMPTS = 3
 
@@ -101,7 +101,7 @@ def _rename_old_db() -> None:
 
 
 def connect() -> sqlite3.Connection:
-    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
     _rename_old_db()
     # isolation_level=None: we manage transactions explicitly with BEGIN/COMMIT.
     conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=10)

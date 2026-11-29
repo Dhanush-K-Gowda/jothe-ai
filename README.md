@@ -49,29 +49,32 @@ framework, no pip install: just the Python standard library and SQLite.
 - **Recall log**: every exchange in a daily markdown file the agent can grep but not edit,
   with secrets masked.
 - **Versioned memory**: hourly commits with agent-written messages, so every change can be seen and undone.
-- **Isolated**: its own `HOME`, skills and settings; your personal `~/.claude` is untouched.
+- **Sandboxed**: three Docker containers. Only the runner has the Claude login, and it has no
+  database or Telegram token; the worker has no internet. Your personal `~/.claude` is untouched.
 
 ## How it fits together
 
 ```
- Telegram ─┐                                                        ┌─▶ Telegram
-           ├─▶ events (inbox) ─▶ worker ─▶ claude -p ─▶ outbox ─────┤
- CLI ──────┘        ▲              │          │  ▲                  └─▶ console
-                    │              │          │  └── mcp_server.py   (timers, send_message)
-          due timers, /dream,      │          └───── data/memory     (read + write)
-          /commit (system cron)    │                 data/history    (read-only)
-                                   └──▶ history log, memory index check
+           ┌─────────────┐  jothe.db  ┌──────────────┐  socket   ┌───────────────┐
+Telegram ◀─▶  telegram   ├───────────▶│    worker    ├──────────▶│    runner     │
+           │  bot token  │  (volume)  │ no internet  │           │ Claude login  │
+           └─────────────┘            │  mcp_server  │◀──────────┤    claude     │
+                                      └──────▲───────┘  HTTP     └───────────────┘
+                                             │        tool calls
+                                timers, /dream, /commit
 ```
 
-One worker, one global conversation, one SQLite file (`data/jothe.db`). Every message is a
-row in `events`; every reply is a row in `outbox`; each channel has a sender that delivers
-its rows.
+One worker, one global conversation, one SQLite file. Every message is a row in `events`;
+every reply is a row in `outbox`; each channel has a sender that delivers its rows. Claude
+runs in its own container: the worker hands it a run over a Unix socket and gets the output
+back, and Claude calls Jothe's tools over HTTP. No container holds more than it needs.
 
 ## Quick start
 
-Requires macOS or Linux and Python 3.10+. Claude Code is installed automatically if missing.
+Needs Docker ([OrbStack](https://orbstack.dev) on a Mac: `brew install --cask orbstack`) and a
+Telegram account. No Docker? See *Without Docker* below.
 
-**1. Create a long-lived token.** The agent runs under its own `HOME`, so it can't see your
+**1. Create a long-lived Claude token.** The agent has its own `HOME`, so it can't see your
 normal login:
 
 ```bash
@@ -79,47 +82,73 @@ claude setup-token
 printf 'export CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" > .envrc
 ```
 
-(`ANTHROPIC_API_KEY` works too. `.envrc` is git-ignored and loaded automatically.)
+(`ANTHROPIC_API_KEY` works too.)
 
-**2. Start the worker** and leave it running:
-
-```bash
-python3 worker.py
-```
-
-**3. Talk to it from the terminal:**
+**2. Create a Telegram bot.** In Telegram, open **@BotFather** → `/newbot` → copy the token:
 
 ```bash
-python3 console.py                     # another terminal: shows replies as they arrive
-python3 enqueue.py "what's on my mind?"
-python3 enqueue.py "what's 2+2" --wait # or wait for the reply right here
+printf 'export TELEGRAM_BOT_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" >> .envrc
+ln -s .envrc .env      # docker compose reads .env to fill in ${…} in compose.yaml
 ```
 
-**4. Connect Telegram** (optional, recommended):
+`.envrc` and `.env` are git-ignored and never copied into an image. Each token goes only to
+the container that names it in `compose.yaml`.
 
-1. In Telegram, open **@BotFather** → `/newbot` → copy the token.
-2. `printf 'export TELEGRAM_BOT_TOKEN=%s\n' "$(pbpaste | tr -d '[:space:]')" >> .envrc`
-3. `python3 telegram.py`, then message your bot. The log prints
-   `Ignored message from unauthorized chat 123456789`.
-4. `echo 'export TELEGRAM_ALLOWED_CHAT_ID=123456789' >> .envrc` and restart `telegram.py`.
+**3. Start it:**
 
-Only that chat is ever served: anyone can find a bot by username, and Jothe can act on your machine.
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+**4. Lock it to you.** Message your bot. The log prints
+`Ignored message from unauthorized chat 123456789`. Then:
+
+```bash
+echo 'export TELEGRAM_ALLOWED_CHAT_ID=123456789' >> .envrc
+docker compose up -d       # recreates telegram with the new value
+```
+
+Only that chat is ever served: anyone can find a bot by username.
 
 **5. Say hi.** You'll get 👀 when it picks your message up, "typing…" while it works, and
 the reply threaded under your message.
+
+<details>
+<summary><b>Without Docker</b></summary>
+
+<br>
+
+Python 3.10+ on macOS or Linux; Claude Code is installed automatically if missing. Same
+`.envrc` (loaded automatically), then in separate terminals:
+
+```bash
+python3 worker.py        # runs claude itself, tools over stdio
+python3 telegram.py
+python3 console.py       # optional: terminal channel
+python3 enqueue.py "what's on my mind?" --wait
+```
+
+Or keep the runner split on one machine: `python3 runner.py`, then start the worker with
+`JOTHE_RUNNER_SOCKET=$PWD/data/runner/runner.sock`.
+
+Everything works the same, minus the walls between the parts.
+
+</details>
 
 ## Commands
 
 | | |
 |---|---|
-| `python3 worker.py` | The agent loop. Run exactly one. |
-| `python3 telegram.py` | Telegram in and out. |
-| `python3 console.py` | Terminal channel: prints replies (`--once`, `--once --peek`). |
-| `python3 enqueue.py "msg"` | Send a message (`--wait`, `--model opus`). |
-| `python3 run_claude.py "msg"` | One-off prompt, no queue, no memory. |
-| `python3 dream.py` | Dream now (or send `/dream` on Telegram). |
-| `python3 commit.py` | Commit memory now. |
-| `python3 memory.py` | Check memory rules and print what's loaded every run. |
+| `docker compose up -d --build` | Build and start (or restart after a code change). |
+| `docker compose logs -f [service]` | Follow logs: `runner`, `worker`, `telegram`. |
+| `docker compose down` | Stop everything. Data stays in `data/` and the `jothe_state` volume. |
+| `docker compose exec worker python3 enqueue.py "msg" --wait` | Send a message from the terminal. |
+| `docker compose exec worker python3 dream.py` | Dream now (or send `/dream` on Telegram). |
+| `docker compose exec worker python3 commit.py` | Commit memory now. |
+| `docker compose exec worker python3 memory.py` | Check memory rules and print what's loaded every run. |
+
+Without Docker, run the same scripts with `python3` directly.
 
 ## How it works
 
@@ -145,8 +174,10 @@ outbox:  pending ─▶ sent | failed
   events always run alone.
 
 ```bash
-sqlite3 -box data/jothe.db "select id, source, kind, status, batch_id, substr(message,1,40) msg from events order by id desc limit 20"
-sqlite3 -box data/jothe.db "select id, channel, status, batch_id, substr(text,1,40) text from outbox order by id desc limit 20"
+# Docker keeps the DB in the jothe_state volume; copy it out to look around
+docker compose cp worker:/state/jothe.db /tmp/jothe.db
+sqlite3 -box /tmp/jothe.db "select id, source, kind, status, batch_id, substr(message,1,40) msg from events order by id desc limit 20"
+sqlite3 -box /tmp/jothe.db "select id, channel, status, batch_id, substr(text,1,40) text from outbox order by id desc limit 20"
 ```
 
 </details>
@@ -193,9 +224,13 @@ To reset short-term context only: `rm data/session.json data/history.jsonl`.
 
 <br>
 
-Each run starts `claude` with `--mcp-config` pointing at `mcp_server.py`, a ~300-line
-stdlib JSON-RPC server (`initialize`, `tools/list`, `tools/call`). Claude launches it;
-`JOTHE_BATCH_ID` tells it which run, and so which channel, it serves.
+`mcp_server.py` is a ~400-line stdlib JSON-RPC server (`initialize`, `tools/list`,
+`tools/call`) with two transports:
+
+- **HTTP** (Docker): the worker serves `POST /mcp`; Claude in the runner calls it. The run's
+  batch id, and so the channel, rides in an `X-Jothe-Batch` header. A random token, new on
+  every worker start and passed only inside `--mcp-config`, keeps other containers out.
+- **stdio** (without Docker): Claude launches it per run; `JOTHE_BATCH_ID` says which run.
 
 | Tool | What it does |
 |---|---|
@@ -210,6 +245,39 @@ stdlib JSON-RPC server (`initialize`, `tools/list`, `tools/call`). Claude launch
 - Timers fire between runs and only while the worker runs. A missed schedule runs once on
   wake, not once per missed slot.
 - Tool errors come back as `isError: true`, so Claude can fix its call.
+
+</details>
+
+<details>
+<summary><b>Containers: telegram, worker, runner</b></summary>
+
+<br>
+
+|  | Claude login | Telegram token | jothe.db | internet | memory/ | history/ |
+|---|---|---|---|---|---|---|
+| **telegram** | – | ✓ | ✓ | ✓ | – | – |
+| **worker** | – | – | ✓ | **–** | rw | rw |
+| **runner** | ✓ | – | – | ✓ | rw | **read-only** |
+
+**Runner.** The only image with Claude Code, and it holds only `runner.py`, `jothe_core.py`
+and `memory.py`. It listens on a Unix socket in a volume that only the worker also mounts:
+
+```
+worker → runner   {"args": [...]}\n, then raw stdin   (half-close = stdin EOF)
+runner → worker   {"stdout": "..."}\n  {"stderr": "..."}\n  {"exit": 0}\n
+```
+
+The worker sends arguments only: the runner picks `HOME`, the login and the binary, and
+refuses `--dangerously-skip-permissions`. If the worker disconnects, claude is killed.
+
+**Enforced by Docker, not by prompts:**
+- `history/`, `CLAUDE.md` and `skills/` are mounted read-only in the runner, so the agent can't
+  rewrite its record or its own rules even if a permission rule were wrong.
+- The worker's network is `internal`: no route to the internet.
+- `jothe.db` is on a named volume, not a Mac folder: SQLite's WAL locking needs a real local
+  disk, and telegram and worker share it.
+- Claude Code is pinned by the image (auto-update off). `docker compose build --no-cache runner`
+  updates it.
 
 </details>
 
@@ -303,18 +371,21 @@ git -C data/memory remote add origin git@github.com:<you>/jothe-memory.git
 
 ```
 jothe_core.py      install Claude, sessions, run_turn (batch + steering), run_task
+runner.py          runs claude for the worker over a Unix socket (runner container)
 worker.py          the loop: timers → claim → run → outbox → history
 db.py              SQLite: events, outbox, timers
 telegram.py        Telegram receiver + sender
 console.py         terminal sender
 enqueue.py         send a message from the CLI
 run_claude.py      one-off prompt, no queue
-mcp_server.py      Jothe's tools for Claude (stdlib JSON-RPC over stdio)
+mcp_server.py      Jothe's tools for Claude (JSON-RPC over HTTP or stdio)
 cron.py            5-field cron parser
 memory.py          memory loading, limits, index rule, git
 history.py         daily conversation log with masking
 dream.py           nightly memory consolidation
 commit.py          hourly memory commits
+Dockerfile         two images: base (telegram, worker) and runner (+ Claude Code)
+compose.yaml       the three containers, their volumes, networks and tokens
 
 data/
 ├── agent-home/.claude/
@@ -322,7 +393,7 @@ data/
 │   └── skills/dreaming/        the dreaming skill                      (in git)
 ├── memory/                     long-term memory, its own git repo      (personal)
 ├── history/                    daily logs                              (personal)
-└── jothe.db                    queue, outbox, timers                   (personal)
+└── jothe.db                    queue, outbox, timers  (personal; Docker: jothe_state volume)
 ```
 
 ## Configuring the agent
@@ -340,11 +411,14 @@ memory folder, and read access to history. To give it more:
 
 | Symptom | Fix |
 |---|---|
+| `required variable … is missing a value` | `.env` → `.envrc` symlink missing (`ln -s .envrc .env`), or the token isn't in `.envrc`. |
+| `runner not reachable at /run/jothe/runner.sock` | The runner container is down: `docker compose ps`, `docker compose logs runner`. |
+| Claude says the `jothe` MCP server failed (401) | Something other than the worker's main process started the run (e.g. `docker compose exec worker python3 -c "…run_task…"`): the token is per worker process. Go through the queue (`enqueue.py`). |
 | `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` missing from `.envrc`. |
 | `.envrc:2: command not found` | The token wrapped onto two lines. Rewrite it with the `printf … pbpaste` command. |
 | `CERTIFICATE_VERIFY_FAILED` (python.org Python on macOS) | Run *Install Certificates.command*, or `pip install --user certifi` and `export SSL_CERT_FILE=$(python3 -m certifi)` in `.envrc`. |
 | Telegram message ignored | Your chat id isn't `TELEGRAM_ALLOWED_CHAT_ID`; the log prints the right one. |
-| `'claude' was not found` after install | Add `~/.local/bin` to `PATH`. |
+| `'claude' was not found` after install (no Docker) | Add `~/.local/bin` to `PATH`. |
 
 ## Limits
 

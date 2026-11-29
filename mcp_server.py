@@ -19,14 +19,31 @@ JOTHE_BATCH_ID in the env tells us which run we belong to, so we know the channe
 (telegram/cli) replies and timers should go to.
 
 Tools: send_message, set_followup, create_schedule, list_timers, cancel_timer.
+
+Two transports, same handlers:
+    stdio   claude starts this file itself (claude runs next to the database)
+    HTTP    the worker serves POST /mcp (serve_http) and claude, in the runner
+            container, connects to it. That keeps the database out of the runner.
+
+            POST /mcp   X-Jothe-Batch: <batch id>   Authorization: Bearer <token>
+            {"jsonrpc":"2.0","id":3,"method":"tools/call",...}
+            -> 200 application/json {"jsonrpc":"2.0","id":3,"result":{...}}
+            -> 202 (no body) for notifications
+
+    The token is random per worker start and only travels inside --mcp-config, so
+    nothing else on the Docker network can call the tools.
 """
 
 from __future__ import annotations
 
+import contextvars
+import hmac
 import json
 import os
 import sys
+import threading
 import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta
 
 import db
@@ -35,7 +52,9 @@ from jothe_core import DEFAULT_MODEL, log
 
 SERVER_INFO = {"name": "jothe", "version": "0.1.0"}
 DEFAULT_PROTOCOL = "2025-06-18"
-BATCH_ID = os.environ.get("JOTHE_BATCH_ID") or None
+# Which run a call belongs to. stdio: one process per run, from the env.
+# HTTP: one server for all runs, set per request from the X-Jothe-Batch header.
+_batch = contextvars.ContextVar("batch_id", default=os.environ.get("JOTHE_BATCH_ID") or None)
 SHOW_FMT = "%a %d %b %H:%M"   # Thu 26 Nov 20:56
 MODELS = ["haiku", "sonnet", "opus"]
 MODEL_PROP = {"type": "string", "enum": MODELS,
@@ -47,18 +66,19 @@ class ToolError(Exception):
     """A mistake in the tool call (bad args...): reported back to Claude, not a crash."""
 
 
+_local = threading.local()
+
+
 def conn():
-    global _conn
-    if _conn is None:
-        _conn = db.connect()
-    return _conn
-
-
-_conn = None
+    # One connection per thread: sqlite connections can't be shared across threads,
+    # and the HTTP server handles each request on its own thread.
+    if getattr(_local, "conn", None) is None:
+        _local.conn = db.connect()
+    return _local.conn
 
 
 def current_channel() -> str:
-    return db.channel_of_batch(conn(), BATCH_ID) or os.environ.get("JOTHE_CHANNEL", "cli")
+    return db.channel_of_batch(conn(), _batch.get()) or os.environ.get("JOTHE_CHANNEL", "cli")
 
 
 def show(local: datetime) -> str:
@@ -72,7 +92,7 @@ def send_message(text: str) -> str:
     if not text:
         raise ToolError("text is empty")
     ch = current_channel()
-    out_id = db.add_outbox(conn(), ch, text, BATCH_ID)
+    out_id = db.add_outbox(conn(), ch, text, _batch.get())
     return f"sent to {ch} (outbox #{out_id}). The user sees it now; your final reply still follows."
 
 
@@ -254,6 +274,28 @@ def handle(req: dict) -> dict | None:
     raise LookupError(f"method not found: {method}")
 
 
+def dispatch(req: dict) -> dict | None:
+    """One JSON-RPC message in, the full response out (None: nothing to send back)."""
+    rid = req.get("id")
+    try:
+        result = handle(req)
+    except LookupError as e:
+        error = {"code": -32601, "message": str(e)}
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        error = {"code": -32603, "message": str(e)}
+    else:
+        if rid is None or result is None:   # notifications get no reply
+            return None
+        return {"jsonrpc": "2.0", "id": rid, "result": result}
+    return {"jsonrpc": "2.0", "id": rid, "error": error} if rid is not None else None
+
+
+PARSE_ERROR = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+
+
+# ---------- stdio transport ----------
+
 def send(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -266,22 +308,64 @@ def main() -> None:
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            send(PARSE_ERROR)
             continue
-        rid = req.get("id")
+        resp = dispatch(req)
+        if resp is not None:
+            send(resp)
+
+
+# ---------- HTTP transport (MCP "streamable HTTP", JSON responses only) ----------
+
+class _Handler(BaseHTTPRequestHandler):
+    token = ""   # set by serve_http
+
+    def _reply(self, code: int, body: dict | list | None = None) -> None:
+        data = json.dumps(body).encode() if body is not None else b""
+        self.send_response(code)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self) -> None:
+        if self.path.rstrip("/") != "/mcp":
+            return self._reply(404, {"error": "not found"})
+        auth = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(auth, f"Bearer {self.token}"):   # constant-time compare
+            return self._reply(401, {"error": "bad token"})
         try:
-            result = handle(req)
-        except LookupError as e:
-            if rid is not None:
-                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": str(e)}})
-            continue
-        except Exception as e:
-            traceback.print_exc(file=sys.stderr)
-            if rid is not None:
-                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(e)}})
-            continue
-        if rid is not None and result is not None:   # notifications get no reply
-            send({"jsonrpc": "2.0", "id": rid, "result": result})
+            msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        except (ValueError, json.JSONDecodeError):
+            return self._reply(400, PARSE_ERROR)
+
+        _batch.set(self.headers.get("X-Jothe-Batch") or None)
+        if isinstance(msg, list):   # JSON-RPC batch (older protocol versions)
+            out = [r for r in map(dispatch, msg) if r is not None]
+            return self._reply(200, out) if out else self._reply(202)
+        resp = dispatch(msg)
+        return self._reply(200, resp) if resp is not None else self._reply(202)
+
+    def do_GET(self) -> None:
+        # GET opens a server->client event stream. We never push, so: not offered.
+        self._reply(405, {"error": "no event stream"})
+
+    def do_DELETE(self) -> None:
+        self._reply(405, {"error": "no sessions"})   # we don't hand out Mcp-Session-Id
+
+    def log_message(self, fmt, *args) -> None:
+        pass   # tool calls are already logged in handle(); skip per-request access logs
+
+
+def serve_http(host: str, port: int, token: str) -> ThreadingHTTPServer:
+    """Start the HTTP transport on a background thread; returns the server."""
+    _Handler.token = token
+    server = ThreadingHTTPServer((host, port), _Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"MCP server listening on http://{host}:{port}/mcp")
+    return server
 
 
 if __name__ == "__main__":

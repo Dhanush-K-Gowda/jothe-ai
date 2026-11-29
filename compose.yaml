@@ -1,0 +1,72 @@
+name: jothe
+
+# Jothe in three containers. Each one gets only what it needs:
+#
+#              Claude login   Telegram token   jothe.db   internet   memory/   history/
+#   telegram        -              yes           yes        yes         -          -
+#   worker          -               -            yes         -         rw         rw
+#   runner         yes              -             -         yes        rw         ro
+#
+#   telegram ──jothe.db (state volume)── worker ──runner.sock──▶ runner ──▶ claude
+#                                          ▲                                  │
+#                                          └──── HTTP :8765/mcp (inner net) ──┘
+#
+#   docker compose up -d --build     (tokens: .env -> .envrc, see README)
+#   docker compose logs -f
+
+x-common: &common
+  restart: unless-stopped
+  environment: &env
+    TZ: ${TZ:-Asia/Kolkata}       # cron schedules are in local time
+
+services:
+  runner:
+    <<: *common
+    build: { context: ., target: runner }
+    environment:
+      <<: *env
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:?missing, see README quick start}
+    volumes:
+      - sock:/run/jothe
+      - ./data/memory:/app/data/memory                    # the agent edits its memory
+      - ./data/history:/app/data/history:ro               # recall only: the OS blocks writes
+      - ./data/agent-home:/app/data/agent-home            # sessions, claude's own state
+      - ./data/agent-home/.claude/CLAUDE.md:/app/data/agent-home/.claude/CLAUDE.md:ro
+      - ./data/agent-home/.claude/skills:/app/data/agent-home/.claude/skills:ro
+    networks: [inner, outside]    # outside: to reach Anthropic
+
+  worker:
+    <<: *common
+    build: { context: ., target: base }
+    command: ["python3", "worker.py"]
+    depends_on: [runner]
+    environment:
+      <<: *env
+      JOTHE_MCP_BIND: 0.0.0.0:8765
+      JOTHE_MCP_URL: http://worker:8765/mcp
+    volumes:
+      - sock:/run/jothe
+      - state:/state
+      - ./data:/app/data           # memory (check + git), history (writes), session.json
+    networks: [inner]              # no internet: it only talks to the runner
+
+  telegram:
+    <<: *common
+    build: { context: ., target: base }
+    command: ["python3", "telegram.py"]
+    environment:
+      <<: *env
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?missing, see README quick start}
+      TELEGRAM_ALLOWED_CHAT_ID: ${TELEGRAM_ALLOWED_CHAT_ID:-}   # empty: logs your chat id, serves no one
+    volumes:
+      - state:/state
+    networks: [outside]
+
+volumes:
+  sock:     # just the socket file; only worker + runner mount it
+  state:    # jothe.db + telegram offset, on the VM's own disk (SQLite needs real locks)
+
+networks:
+  inner:
+    internal: true    # no route to the internet
+  outside: {}

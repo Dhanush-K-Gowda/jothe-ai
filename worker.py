@@ -32,8 +32,10 @@ import commit
 import db
 import dream
 import history
+import mcp_server
 import memory
-from jothe_core import DEFAULT_MODEL, ensure_claude, log, run_turn
+from jothe_core import (DEFAULT_MODEL, MCP_BIND, MCP_TOKEN, ensure_claude, log,
+                         run_turn, use_runner)
 
 IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
 
@@ -86,7 +88,13 @@ def _on_sigterm(signum, frame):
 
 def main() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
-    ensure_claude()  # install/check once at startup, not per event
+    if use_runner():
+        log("Claude runs in the runner (JOTHE_RUNNER_SOCKET); not starting it here")
+        # ...so our tools can't be a child of claude anymore: serve them over HTTP.
+        host, _, port = MCP_BIND.rpartition(":")
+        mcp_server.serve_http(host, int(port), MCP_TOKEN)
+    else:
+        ensure_claude()  # install/check once at startup, not per event
     conn = db.connect()
     memory.ensure()
     dream.ensure_schedule(conn)

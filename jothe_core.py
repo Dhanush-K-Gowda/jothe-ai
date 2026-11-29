@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import queue
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ import time
 import urllib.request
 
 import memory
+from runner import RemoteClaude
 
 INSTALL_URL = "https://claude.ai/install.sh"
 # The native installer puts the binary here; it may not be on PATH yet
@@ -38,6 +40,9 @@ FALLBACK_PATHS = [
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 AGENT_HOME = os.path.join(DATA_DIR, "agent-home")
+# Files shared by several processes (SQLite DB, telegram offset). Docker puts them on a
+# named volume instead of a Mac folder: SQLite's WAL locking needs a real local disk.
+STATE_DIR = os.environ.get("JOTHE_STATE_DIR") or DATA_DIR
 STATE_FILE = os.path.join(DATA_DIR, "session.json")    # current session pointer
 HISTORY_FILE = os.path.join(DATA_DIR, "history.jsonl")  # text-only chat log
 
@@ -317,19 +322,29 @@ POLL_SECS = 1.0  # how often to check for new messages while a turn is running
 MCP_SERVER = os.path.join(BASE_DIR, "mcp_server.py")
 
 
+# Runner mode: the worker serves MCP over HTTP (mcp_server.serve_http) and claude, in the
+# runner, connects to it. In Docker: bind 0.0.0.0:8765, URL http://worker:8765/mcp.
+MCP_BIND = os.environ.get("JOTHE_MCP_BIND", "127.0.0.1:8765")
+MCP_URL = os.environ.get("JOTHE_MCP_URL", "http://127.0.0.1:8765/mcp")
+MCP_TOKEN = secrets.token_urlsafe(32)   # new each worker start; only sent inside --mcp-config
+
+
 def mcp_args(batch_id: str | None) -> list[str]:
     """
-    Give claude Jothe's own tools (timers, send_message) via mcp_server.py.
-    Claude starts the server itself; JOTHE_BATCH_ID tells it which run it serves.
+    Give claude Jothe's own tools (timers, send_message, ...).
+      local:  claude starts mcp_server.py itself (stdio); JOTHE_BATCH_ID says which run.
+      runner: claude calls the worker's HTTP server; the batch id rides in a header.
     --allowedTools pre-approves every tool of that server (-p can't ask), plus
     reading/writing data/memory/ and nothing else on disk.
     """
-    config = {"mcpServers": {"jothe": {
-        "command": sys.executable,
-        "args": [MCP_SERVER],
-        "env": {"JOTHE_BATCH_ID": batch_id or ""},
-    }}}
-    return ["--mcp-config", json.dumps(config),
+    if use_runner():
+        server = {"type": "http", "url": MCP_URL,
+                  "headers": {"Authorization": f"Bearer {MCP_TOKEN}",
+                              "X-Jothe-Batch": batch_id or ""}}
+    else:
+        server = {"command": sys.executable, "args": [MCP_SERVER],
+                  "env": {"JOTHE_BATCH_ID": batch_id or ""}}
+    return ["--mcp-config", json.dumps({"mcpServers": {"jothe": server}}),
             "--allowedTools", "mcp__jothe", *memory.allowed_tools(),
             "--disallowedTools", *memory.disallowed_tools()]
 
@@ -345,6 +360,27 @@ def build_prompt(messages: list[str]) -> str:
 def _user_msg(text: str) -> str:
     """One line of stream-json input = one user message."""
     return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+
+def use_runner() -> bool:
+    """JOTHE_RUNNER_SOCKET set -> claude runs in the runner (runner.py), not here."""
+    return bool(os.environ.get("JOTHE_RUNNER_SOCKET"))
+
+
+def claude_bin() -> str:
+    """claude's path here, or a placeholder when the runner runs it (it picks the binary)."""
+    return "claude" if use_runner() else ensure_claude()
+
+
+def spawn(cmd: list[str], env: dict):
+    """
+    Start claude here (Popen) or in the runner (RemoteClaude): same interface either way.
+    With the runner, `env` is ignored: the runner sets HOME and the login itself.
+    """
+    if use_runner():
+        return RemoteClaude(cmd[1:])
+    return subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, bufsize=1)
 
 
 def _pump(stream, q: queue.Queue) -> None:
@@ -383,8 +419,7 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
     cmd += ["--append-system-prompt", "\n\n".join(system)]
     cmd += extra
 
-    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, bufsize=1)
+    proc = spawn(cmd, env)
     out_q: queue.Queue = queue.Queue()
     threading.Thread(target=_pump, args=(proc.stdout, out_q), daemon=True).start()
     err_lines: list[str] = []
@@ -451,7 +486,7 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
 
     Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run]}.
     """
-    claude = ensure_claude()
+    claude = claude_bin()
     os.makedirs(DATA_DIR, exist_ok=True)
     home = os.path.abspath(home)
     os.makedirs(home, exist_ok=True)
@@ -486,7 +521,7 @@ def run_task(prompt: str, model: str = DEFAULT_MODEL, batch_id: str | None = Non
     Memory + Jothe's tools are still available. Returns like run_turn.
     resume_id: continue that task's own session (e.g. a dream's size cleanup).
     """
-    claude = ensure_claude()
+    claude = claude_bin()
     home = os.path.abspath(home)
     os.makedirs(home, exist_ok=True)
     env = agent_env(home)
