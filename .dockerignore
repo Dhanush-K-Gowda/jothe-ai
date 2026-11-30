@@ -8,3 +8,8 @@ assets/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Setup runs on your machine, never inside Jothe's images.
+setup
+onboarding/
+ONBOARDING.md

@@ -11,6 +11,7 @@ name: jothe
 #                                          ▲                                  │
 #                                          └──── HTTP :8765/mcp (inner net) ──┘
 #
+#   ./setup                          (asks for the tokens, writes .envrc, starts this)
 #   docker compose up -d --build     (tokens: .env -> .envrc, see README)
 #   docker compose logs -f
 
@@ -25,7 +26,9 @@ services:
     build: { context: ., target: runner }
     environment:
       <<: *env
-      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:?missing, see README quick start}
+      # one of the two, from ./setup (an empty one is ignored)
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     volumes:
       - sock:/run/jothe
       - ./data/memory:/app/data/memory                    # the agent edits its memory

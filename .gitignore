@@ -1,6 +1,8 @@
 # Secrets
 .envrc
 .env
+# ./setup writes .envrc.tmp first, then renames it to .envrc
+.envrc.tmp
 
 # Python
 __pycache__/

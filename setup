@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Set up Jothe and start it.
+#
+#   ./setup          check Docker, ask three questions here in the terminal, start Jothe
+#   ./setup --web    the same questions as a page on http://127.0.0.1:8090
+#   ./setup token    get a Claude token: runs `claude setup-token` in Jothe's runner image,
+#                    so you don't need Claude Code installed
+#
+# Run it again any time to change something: what's set is kept unless you replace it.
+# The questions are onboarding/wizard.py; it writes .envrc (and links .env to it).
+set -euo pipefail
+cd "$(dirname "$0")"
+
+say()  { printf '%s\n' "$*"; }
+fail() { printf '✗ %s\n' "$*" >&2; exit 1; }
+
+# OrbStack's CLI isn't always on PATH in a fresh terminal.
+[ -x "$HOME/.orbstack/bin/docker" ] && PATH="$HOME/.orbstack/bin:$PATH"
+
+check_docker() {
+  command -v docker >/dev/null 2>&1 ||
+    fail "Docker isn't installed. See ONBOARDING.md, step 1."
+  docker info >/dev/null 2>&1 ||
+    fail "Docker isn't running (or you can't use it). Open Docker Desktop or OrbStack, wait until it's ready, and run ./setup again. On Linux: add yourself to the docker group, or use sudo."
+  docker compose version >/dev/null 2>&1 ||
+    fail "This Docker has no 'docker compose'. Update Docker."
+  say "✓ Docker is running."
+}
+
+if [ "${1:-}" = "token" ]; then
+  check_docker
+  say "Building Jothe's runner image (it has Claude Code; the first time takes a minute)..."
+  docker build --quiet --target runner -t jothe-runner . >/dev/null
+  say "Open the link below, log in with your Claude account (Pro or Max), and paste the code back here."
+  docker run --rm -it jothe-runner claude setup-token
+  exit 0
+fi
+
+check_docker
+
+# Containers run as user 1000. On a Linux server the folders belong to whoever ran this.
+mkdir -p data/memory data/history data/uploads data/agent-home/.claude/skills
+if [ "$(uname)" = "Linux" ]; then
+  if [ "$(id -u)" = "0" ]; then
+    chown -R 1000:1000 data
+  elif [ "$(id -u)" != "1000" ]; then
+    say "! Jothe's containers run as user 1000, you are $(id -u). If they can't write to data/, run:"
+    say "    sudo chown -R 1000:1000 data"
+  fi
+fi
+
+# Two programs reading one bot's messages conflict: pause Jothe's while setup talks to it.
+tg="$(docker ps -q --filter label=com.docker.compose.project=jothe \
+                   --filter label=com.docker.compose.service=telegram)"
+started=0
+resume() { [ "$started" = 1 ] || [ -z "$tg" ] || docker start "$tg" >/dev/null 2>&1 || true; }
+trap resume EXIT
+if [ -n "$tg" ]; then
+  say "Pausing Jothe's Telegram bridge while setup talks to your bot..."
+  docker stop "$tg" >/dev/null
+fi
+
+host_tz() {   # /etc/localtime -> .../zoneinfo/Asia/Kolkata
+  readlink /etc/localtime 2>/dev/null | sed -n 's#.*zoneinfo/##p'
+}
+
+# Your own Python if it's new enough, otherwise Jothe's base image (Python + tzdata).
+if python3 -c 'import sys, zoneinfo; zoneinfo.ZoneInfo("UTC"); sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+  python3 onboarding/wizard.py ${1+"$@"} || exit 1
+else
+  say "Getting setup ready in Docker (no Python 3.9+ here)..."
+  docker build --quiet --target base -t jothe-setup . >/dev/null
+  docker run --rm -it --user "$(id -u):$(id -g)" \
+    -v "$PWD:/project" -e JOTHE_PROJECT_DIR=/project \
+    -e SETUP_HOST=0.0.0.0 -e HOST_TZ="$(host_tz)" -p 127.0.0.1:8090:8090 \
+    jothe-setup python3 /project/onboarding/wizard.py ${1+"$@"} || exit 1
+fi
+
+say ""
+say "Starting Jothe (the first build takes a few minutes)..."
+docker compose up -d --build
+started=1
+
+say ""
+say "✓ Jothe is running. Say hi to your bot on Telegram."
+say "  What it's doing:  docker compose logs -f worker"
+say "  Change settings:  ./setup"
+say "  Stop / start:     docker compose down / docker compose up -d"

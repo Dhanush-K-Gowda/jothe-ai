@@ -78,7 +78,32 @@ back, and Claude calls Jothe's tools over HTTP. No container holds more than it 
 ## Quick start
 
 Needs Docker ([OrbStack](https://orbstack.dev) on a Mac: `brew install --cask orbstack`) and a
-Telegram account. No Docker? See *Without Docker* below.
+Telegram account. New to all this? **[ONBOARDING.md](ONBOARDING.md)** walks through it step
+by step, on your computer or on a server.
+
+```bash
+git clone https://github.com/Dhanush-K-Gowda/jothe-ai.git && cd jothe-ai
+./setup            # or ./setup --web for the same steps as a page
+```
+
+`./setup` checks Docker is running, then asks three things, checking each before saving:
+
+1. **Claude login**: a long-lived token (`./setup token` gets one without Claude Code
+   installed; `claude setup-token` if you have it) or an `ANTHROPIC_API_KEY`.
+2. **Telegram**: your bot token from @BotFather (checked with `getMe`), then you message
+   the bot and setup finds your chat id. Jothe answers only that chat.
+3. **Timezone**: guessed, checked with `zoneinfo`.
+
+It writes `export KEY=value` lines to `.envrc` (mode 600), links `.env` → `.envrc` for
+docker compose, and runs `docker compose up -d --build`. Run it again to change anything:
+what's set is kept unless you replace it, and other lines in `.envrc` are left alone.
+Then say hi: you'll get 👀 when it picks your message up, "typing…" while it works, and
+the reply threaded under your message.
+
+<details>
+<summary><b>Setting it up by hand</b></summary>
+
+<br>
 
 **1. Create a long-lived Claude token.** The agent has its own `HOME`, so it can't see your
 normal login:
@@ -120,6 +145,8 @@ Only that chat is ever served: anyone can find a bot by username.
 **5. Say hi.** You'll get 👀 when it picks your message up, "typing…" while it works, and
 the reply threaded under your message.
 
+</details>
+
 <details>
 <summary><b>Without Docker</b></summary>
 
@@ -146,6 +173,8 @@ Everything works the same, minus the walls between the parts.
 
 | | |
 |---|---|
+| `./setup` (`--web`) | Set up or change tokens, chat id and timezone, then start. |
+| `./setup token` | Get a Claude token without installing Claude Code. |
 | `docker compose up -d --build` | Build and start (or restart after a code change). |
 | `docker compose logs -f [service]` | Follow logs: `runner`, `worker`, `telegram`. |
 | `docker compose down` | Stop everything. Data stays in `data/` and the `jothe_state` volume. |
@@ -455,6 +484,9 @@ memory.py          memory loading, limits, index rule, git
 history.py         daily conversation log with masking
 dream.py           nightly memory consolidation
 commit.py          hourly memory commits
+setup              guided setup: checks Docker, asks, writes .envrc, starts everything
+onboarding/        the setup wizard: terminal + --web page (wizard.py, wizard.html)
+ONBOARDING.md      step-by-step guide for non-coders
 Dockerfile         two images: base (telegram, worker) and runner (+ Claude Code)
 compose.yaml       the three containers, their volumes, networks and tokens
 
@@ -484,7 +516,8 @@ everything else (see *Permissions and approvals*). To stop being asked about web
 
 | Symptom | Fix |
 |---|---|
-| `required variable … is missing a value` | `.env` → `.envrc` symlink missing (`ln -s .envrc .env`), or the token isn't in `.envrc`. |
+| `required variable … is missing a value` | `.env` → `.envrc` symlink missing, or the token isn't in `.envrc`. Run `./setup`. |
+| Setup says something else is reading the bot's messages | Another copy of setup, or a Jothe telegram container outside this folder, is polling the same bot. Stop it and run `./setup` again. |
 | `runner not reachable at /run/jothe/runner.sock` | The runner container is down: `docker compose ps`, `docker compose logs runner`. |
 | Claude says the `jothe` MCP server failed (401) | Something other than the worker's main process started the run (e.g. `docker compose exec worker python3 -c "…run_task…"`): the token is per worker process. Go through the queue (`enqueue.py`). |
 | `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` missing from `.envrc`. |
@@ -507,5 +540,5 @@ everything else (see *Permissions and approvals*). To stop being asked about web
 - Dreaming is inspired by Anthropic's
   [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory).
 - The *Build Self-Improving Always-On Agents* talk, and
-  [neural-agent](https://github.com/avbiswas/neural-agent), whose dreaming skill and memory
-  layout Jothe adapts.
+  [neural-agent](https://github.com/avbiswas/neural-agent), whose dreaming skill, memory
+  layout and guided setup (`./setup`, terminal or web, checked as you go) Jothe adapts.
