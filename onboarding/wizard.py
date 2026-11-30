@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Set up Jothe: three questions, each checked before anything is saved, then .envrc is written.
+Set up Jothe: three questions (and an optional fourth), each checked before anything is
+saved, then .envrc is written.
 
     ./setup            the questions, here in the terminal
     ./setup --web      the same as a page on http://127.0.0.1:8090 (./setup prints the link)
@@ -10,6 +11,8 @@ Steps:
     2. Telegram         the bot token (checked with getMe), then your chat id: you message
                         the bot and we spot it with getUpdates
     3. Timezone         for "remind me at 6pm" (checked with zoneinfo)
+    4. GitHub backup    optional: a fine-grained token that can push to two private repos,
+                        jothe-memory and jothe-history (checked against GitHub's API)
 
 Writes `export KEY=value` lines to .envrc (mode 600) and links .env -> .envrc, which is
 what docker compose reads. Running it again keeps what's set unless you replace it, and
@@ -22,6 +25,7 @@ updates get "409 Conflict".
 
 from __future__ import annotations
 
+import base64
 import getpass
 import http.server
 import json
@@ -45,6 +49,11 @@ PORT = int(os.environ.get("SETUP_PORT", "8090"))
 CLAUDE_KEYS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 CLAUDE_RE = re.compile(r"^sk-ant-(oat|api)\d{2}-[A-Za-z0-9_-]{20,}$")
 TELEGRAM_RE = re.compile(r"^\d{5,12}:[A-Za-z0-9_-]{30,}$")
+GITHUB_KEYS = ("GITHUB_BACKUP_TOKEN", "GITHUB_BACKUP_OWNER")
+GITHUB_RE = re.compile(r"^github_pat_[A-Za-z0-9_]{40,}$")
+BACKUP_REPOS = ("jothe-memory", "jothe-history")
+TOKEN_URL = ("https://github.com/settings/personal-access-tokens/new?name=Jothe+backup"
+             "&description=Push+Jothe%27s+memory+and+history&contents=write")
 LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
@@ -188,6 +197,47 @@ def find_chat(token: str, offset: int, seconds: float) -> tuple[str, str] | None
     return None
 
 
+def github(token: str, url: str) -> tuple[int, dict]:
+    """GET from GitHub with the token. Returns (status, json or {}). Never raises for HTTP."""
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode(),
+        "Accept": "application/vnd.github+json", "User-Agent": "jothe-setup"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read()
+            return resp.status, (json.loads(body) if url.startswith("https://api.") else {})
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except (urllib.error.URLError, OSError):
+        return 0, {}
+
+
+def check_github(token: str) -> tuple[str | None, list[str]]:
+    """
+    (your GitHub username, problems). OK only with no problems: the token works, both
+    repos exist, are private, and the token can push to them.
+    """
+    if not GITHUB_RE.match(token):
+        return None, ["That isn't a fine-grained token (they start with github_pat_). A classic "
+                      "token can reach every repo you have; make a fine-grained one."]
+    code, me = github(token, "https://api.github.com/user")
+    if code != 200:
+        return None, ["GitHub doesn't accept that token." if code else "Couldn't reach GitHub."]
+    login, problems = me["login"], []
+    for name in BACKUP_REPOS:
+        code, repo = github(token, f"https://api.github.com/repos/{login}/{name}")
+        if code != 200:
+            problems.append(f"{name}: not found, or the token can't see it. Create it as a private "
+                            f"repo (github.com/new) and add it to the token's repositories.")
+        elif not repo.get("private"):
+            problems.append(f"{name} is public. Make it private first: it holds your memory and chats.")
+        # Asking for push access answers 200 only if this token may write to the repo.
+        elif github(token, f"https://github.com/{login}/{name}.git/info/refs?service=git-receive-pack")[0] != 200:
+            problems.append(f"{name}: the token can read it but not write. Give it "
+                            "Contents: Read and write.")
+    return login, problems
+
+
 def guess_tz() -> str:
     for name in (read_env().get("TZ"), os.environ.get("HOST_TZ"), os.environ.get("TZ")):
         if name and check_tz(name):
@@ -228,12 +278,12 @@ def ask_secret(question: str) -> str:
     return getpass.getpass(f"{question} (hidden as you paste): ").strip()
 
 
-def yes(question: str) -> bool:
-    return ask(f"{question} (Y/n)", "y").lower().startswith("y")
+def yes(question: str, default: bool = True) -> bool:
+    return ask(f"{question} ({'Y/n' if default else 'y/N'})", "y" if default else "n").lower().startswith("y")
 
 
 def step(n: int, title: str) -> None:
-    print(f"\n── {n}/3  {title} " + "─" * (44 - len(title)))
+    print(f"\n── {n}/4  {title} " + "─" * (44 - len(title)))
 
 
 CLAUDE_HELP = """Jothe needs its own Claude login: a long-lived token from your Pro or Max plan.
@@ -243,10 +293,19 @@ CLAUDE_HELP = """Jothe needs its own Claude login: a long-lived token from your 
   • It prints a token starting with sk-ant-oat. Copy it.
 An API key (sk-ant-api...) works too."""
 
+GITHUB_HELP = f"""Back up Jothe's memory and chat history to two PRIVATE GitHub repos, pushed
+about a minute after each hourly commit. Only Jothe's backup container gets the token.
+  1. Create two private repos (github.com/new), empty:  {"  and  ".join(BACKUP_REPOS)}
+  2. Create a fine-grained token:
+       {TOKEN_URL}
+     Repository access: Only select repositories -> pick those two.
+     Permissions: Contents -> Read and write (the link sets it). Nothing else.
+  3. Paste it here. (Enter with nothing skips this step.)"""
+
 
 def cli() -> bool:
     env, new = read_env(), {}
-    print("\njothe · setup\nThree steps. Each answer is checked before anything is saved.")
+    print("\njothe · setup\nThree steps and an optional backup. Each answer is checked before anything is saved.")
 
     step(1, "Claude login")
     if not ((env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY"))
@@ -305,6 +364,27 @@ def cli() -> bool:
         zone = ask("✗ Unknown timezone. Use a name like Asia/Kolkata or America/New_York")
     new["TZ"] = zone
 
+    step(4, "GitHub backup (optional)")
+    owner = env.get("GITHUB_BACKUP_OWNER")
+    keep = bool(env.get("GITHUB_BACKUP_TOKEN") and owner) and \
+        yes(f"Backup to github.com/{owner} is on. Keep it?")
+    if not keep and (yes("Set it up with a new token? (No turns backup off)") if owner else
+                     yes("Back up memory and history to private GitHub repos?", default=False)):
+        print(GITHUB_HELP)
+        while True:
+            token = ask_secret("Paste the token")
+            if not token:
+                break
+            login, problems = check_github(token)
+            if login and not problems:
+                new.update(GITHUB_BACKUP_TOKEN=token, GITHUB_BACKUP_OWNER=login)
+                print(f"✓ Backing up to github.com/{login}/{{{','.join(BACKUP_REPOS)}}}.")
+                break
+            print("✗ " + "\n✗ ".join(problems))
+    elif not keep and owner:
+        new.update(dict.fromkeys(GITHUB_KEYS))
+        print("Backup off.")
+
     warning = write_env(new)
     print("\n✓ Saved to .envrc (only you can read it).")
     if warning:
@@ -345,7 +425,9 @@ class Wizard(http.server.BaseHTTPRequestHandler):
         state = {"key": KEY,
                  "claude": bool(env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")),
                  "telegram": bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_ALLOWED_CHAT_ID")),
-                 "tz": guess_tz()}
+                 "tz": guess_tz(),
+                 "github": env.get("GITHUB_BACKUP_OWNER", "") if env.get("GITHUB_BACKUP_TOKEN") else "",
+                 "repos": BACKUP_REPOS, "token_url": TOKEN_URL}
         page = PAGE.replace("/*STATE*/null", json.dumps(state).replace("</", "<\\/"))
         self._send(200, page, "text/html")
 
@@ -386,6 +468,17 @@ class Wizard(http.server.BaseHTTPRequestHandler):
             if check_tz(value):
                 cls.pending["TZ"] = value
                 answer = {"ok": True}
+        elif self.path == "/check/github":
+            if body.get("off"):
+                cls.pending.update(dict.fromkeys(GITHUB_KEYS))
+                answer = {"ok": True}
+            else:
+                login, problems = check_github(value)
+                if login and not problems:
+                    cls.pending.update(GITHUB_BACKUP_TOKEN=value, GITHUB_BACKUP_OWNER=login)
+                    answer = {"ok": True, "owner": login}
+                else:
+                    answer = {"ok": False, "error": " ".join(problems)}
         elif self.path == "/finish":
             merged = {**read_env(), **cls.pending}
             merged = {k: v for k, v in merged.items() if v is not None}

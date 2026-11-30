@@ -55,7 +55,9 @@ framework, no pip install: just the Python standard library and SQLite.
 - **Asks before risky actions**: tools on an "ask" list send you **[Approve] [Deny]** buttons on
   Telegram and wait for your tap. A "deny" list blocks tools outright (there's no shell).
 - **Versioned memory**: hourly commits with agent-written messages, so every change can be seen and undone.
-- **Sandboxed**: three Docker containers. Only the runner has the Claude login, and it has no
+- **GitHub backup** (optional): memory and history pushed to two private repos, by a container
+  that holds only a token for those two repos.
+- **Sandboxed**: separate Docker containers. Only the runner has the Claude login, and it has no
   database or Telegram token; the worker has no internet. Your personal `~/.claude` is untouched.
 
 ## How it fits together
@@ -93,6 +95,7 @@ git clone https://github.com/Dhanush-K-Gowda/jothe-ai.git && cd jothe-ai
 2. **Telegram**: your bot token from @BotFather (checked with `getMe`), then you message
    the bot and setup finds your chat id. Jothe answers only that chat.
 3. **Timezone**: guessed, checked with `zoneinfo`.
+4. **GitHub backup** (optional): a fine-grained token for two private repos (see *Backups*).
 
 It writes `export KEY=value` lines to `.envrc` (mode 600), links `.env` → `.envrc` for
 docker compose, and runs `docker compose up -d --build`. Run it again to change anything:
@@ -173,14 +176,14 @@ Everything works the same, minus the walls between the parts.
 
 | | |
 |---|---|
-| `./setup` (`--web`) | Set up or change tokens, chat id and timezone, then start. |
+| `./setup` (`--web`) | Set up or change tokens, chat id, timezone and backup, then start. |
 | `./setup token` | Get a Claude token without installing Claude Code. |
 | `docker compose up -d --build` | Build and start (or restart after a code change). |
-| `docker compose logs -f [service]` | Follow logs: `runner`, `worker`, `telegram`. |
+| `docker compose logs -f [service]` | Follow logs: `runner`, `worker`, `telegram`, `backup`. |
 | `docker compose down` | Stop everything. Data stays in `data/` and the `jothe_state` volume. |
 | `docker compose exec worker python3 enqueue.py "msg" --wait` | Send a message from the terminal. |
 | `docker compose exec worker python3 dream.py` | Dream now (or send `/dream` on Telegram). |
-| `docker compose exec worker python3 commit.py` | Commit memory now. |
+| `docker compose exec worker python3 commit.py` | Commit memory and history now (backup pushes within a minute). |
 | `docker compose exec worker python3 memory.py` | Check memory rules and print what's loaded every run. |
 
 Without Docker, run the same scripts with `python3` directly.
@@ -284,15 +287,16 @@ To reset short-term context only: `rm data/session.json data/history.jsonl`.
 </details>
 
 <details>
-<summary><b>Containers: telegram, worker, runner</b></summary>
+<summary><b>Containers: telegram, worker, runner, backup</b></summary>
 
 <br>
 
-|  | Claude login | Telegram token | jothe.db | internet | memory/ | history/ |
-|---|---|---|---|---|---|---|
-| **telegram** | – | ✓ | ✓ | ✓ | – | – |
-| **worker** | – | – | ✓ | **–** | rw | rw |
-| **runner** | ✓ | – | – | ✓ | rw | **read-only** |
+|  | Claude login | Telegram token | GitHub token | jothe.db | internet | memory/ | history/ |
+|---|---|---|---|---|---|---|---|
+| **telegram** | – | ✓ | – | ✓ | ✓ | – | – |
+| **worker** | – | – | – | ✓ | **–** | rw | rw |
+| **runner** | ✓ | – | – | – | ✓ | rw | **read-only** |
+| **backup** | – | – | ✓ | – | ✓ | read-only | read-only |
 
 **Runner.** The only image with Claude Code, and it holds only `runner.py`, `jothe_core.py`
 and `memory.py`. It listens on a Unix socket in a volume that only the worker also mounts:
@@ -389,16 +393,61 @@ common token patterns become `***`.
 
 **Versions.** `data/memory/` is its own git repo. Every hour, if it changed, a fresh sonnet
 session reads the diff and writes the commit message; the harness runs git. Jothe has no
-git or shell access, so it can't rewrite history.
+git or shell access, so it can't rewrite history. `data/history/` is a git repo too, with
+plain hourly commits ("History up to 2026-11-30 14:00").
 
 ```bash
 git -C data/memory log -p          # every memory change
 git -C data/memory revert <sha>    # undo one
-
-# optional backup: a separate PRIVATE repo, pushed after every commit
-gh repo create jothe-memory --private
-git -C data/memory remote add origin git@github.com:<you>/jothe-memory.git
+git -C data/history log --stat     # when the logs grew
 ```
+
+</details>
+
+<details>
+<summary><b>Backups</b></summary>
+
+<br>
+
+Optional. The `backup` container pushes `data/memory` and `data/history` to two **private**
+GitHub repos, about a minute after each hourly commit:
+
+```
+worker (no internet)          backup (internet, GitHub token)          GitHub (private)
+  hourly: git commit  ──▶  data/memory  (ro)  ── push ──▶  <you>/jothe-memory
+                      ──▶  data/history (ro)  ── push ──▶  <you>/jothe-history
+```
+
+- It's the only container with the token. The worker can't push (no internet), and the
+  runner, where Claude runs, never sees it.
+- It mounts both folders read-only: it can push, not change anything.
+- The token is fine-grained: **Contents: Read and write** on those two repos and nothing else.
+  It's sent as an HTTP header from the environment, never in a URL, a command line or a file.
+- No token: the container idles and logs "Off".
+
+**Turn it on.** Create two empty private repos, `jothe-memory` and `jothe-history`. Then
+create a [fine-grained token](https://github.com/settings/personal-access-tokens/new?name=Jothe+backup&contents=write)
+with *Only select repositories* → those two, and *Contents: Read and write*. Run `./setup`
+and paste it at step 4. Setup checks that both repos exist, are private, and that the token
+can push to them, then saves `GITHUB_BACKUP_TOKEN` and `GITHUB_BACKUP_OWNER` in `.envrc`.
+
+**Check it.** `docker compose logs backup` shows each push.
+
+**Restore** (new machine, or lost data). Before the first start, so nothing new gets committed:
+
+```bash
+git clone https://github.com/Dhanush-K-Gowda/jothe-ai.git && cd jothe-ai
+mkdir -p data
+git clone https://github.com/<you>/jothe-memory.git  data/memory
+git clone https://github.com/<you>/jothe-history.git data/history
+./setup                       # tokens, chat id, timezone; backup token again at step 4
+```
+
+On a Linux server run `./setup` as root, or `sudo chown -R 1000:1000 data` afterwards.
+The token expires on the date you chose; when it does, pushes fail in the log. Make a new
+one and paste it at step 4.
+
+To roll back one bad change instead, use `git -C data/memory revert <sha>` (see above).
 
 </details>
 
@@ -483,12 +532,13 @@ cron.py            5-field cron parser
 memory.py          memory loading, limits, index rule, git
 history.py         daily conversation log with masking
 dream.py           nightly memory consolidation
-commit.py          hourly memory commits
+commit.py          hourly commits of memory and history
+backup.py          pushes them to your private GitHub repos (backup container)
 setup              guided setup: checks Docker, asks, writes .envrc, starts everything
 onboarding/        the setup wizard: terminal + --web page (wizard.py, wizard.html)
 ONBOARDING.md      step-by-step guide for non-coders
-Dockerfile         two images: base (telegram, worker) and runner (+ Claude Code)
-compose.yaml       the three containers, their volumes, networks and tokens
+Dockerfile         two images: base (telegram, worker, backup) and runner (+ Claude Code)
+compose.yaml       the four containers, their volumes, networks and tokens
 
 data/
 ├── agent-home/.claude/
@@ -496,7 +546,7 @@ data/
 │   ├── settings.json           allow / ask / deny rules for tools      (in git)
 │   └── skills/dreaming/        the dreaming skill                      (in git)
 ├── memory/                     long-term memory, its own git repo      (personal)
-├── history/                    daily logs                              (personal)
+├── history/                    daily logs, its own git repo            (personal)
 ├── uploads/                    files you sent on Telegram              (personal)
 └── jothe.db                    queue, outbox, timers  (personal; Docker: jothe_state volume)
 ```
@@ -524,6 +574,7 @@ everything else (see *Permissions and approvals*). To stop being asked about web
 | `.envrc:2: command not found` | The token wrapped onto two lines. Rewrite it with the `printf … pbpaste` command. |
 | `CERTIFICATE_VERIFY_FAILED` (python.org Python on macOS) | Run *Install Certificates.command*, or `pip install --user certifi` and `export SSL_CERT_FILE=$(python3 -m certifi)` in `.envrc`. |
 | No approval buttons, Jothe waits 10 min then gives up | The telegram container is down, or the run came from the terminal: buttons only go to Telegram. |
+| `backup: … push failed` in the logs | Token expired or lost access, or a repo was renamed. Make a new token and run `./setup`. "rejected (fetch first)": the GitHub repo has commits your copy doesn't (e.g. made on github.com); don't edit the backup repos by hand. |
 | Telegram message ignored | Your chat id isn't `TELEGRAM_ALLOWED_CHAT_ID`; the log prints the right one. |
 | `'claude' was not found` after install (no Docker) | Add `~/.local/bin` to `PATH`. |
 

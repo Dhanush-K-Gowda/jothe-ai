@@ -84,6 +84,10 @@ Each answer is checked right away, so a typo can't slip through. Your keys are s
    only you: anyone can find a bot by its username, but strangers get no reply.
 3. **Timezone.** Already guessed; just confirm it (e.g. `Asia/Kolkata`). Reminders like
    "at 6pm" use it.
+4. **GitHub backup (optional).** Copies Jothe's memory and chat history to two private
+   GitHub repos every hour, so losing the computer doesn't lose them. You need a free GitHub
+   account; setup shows what to create (two private repos and a token that can only reach
+   them). Press Enter to skip; you can add it later by running `./setup` again.
 
 Then setup starts Jothe. The first start builds everything and takes a few minutes:
 
@@ -119,3 +123,5 @@ Then setup starts Jothe. The first start builds everything and takes a few minut
 - **"Not logged in" in the logs:** the Claude token expired or was revoked. Run
   `./setup token`, then `./setup` and paste the new one.
 - **Update Jothe:** `git pull`, then `docker compose up -d --build`.
+- **Moving to a new machine with backup on:** see "Backups" in the README; you clone your
+  two backup repos into `data/` before running `./setup`.

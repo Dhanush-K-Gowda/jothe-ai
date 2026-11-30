@@ -1,11 +1,12 @@
 name: jothe
 
-# Jothe in three containers. Each one gets only what it needs:
+# Jothe in four containers. Each one gets only what it needs:
 #
-#              Claude login   Telegram token   jothe.db   internet   memory/   history/   uploads/
-#   telegram        -              yes           yes        yes         -          -          rw
-#   worker          -               -            yes         -         rw         rw          -
-#   runner         yes              -             -         yes        rw         ro         ro
+#              Claude login   Telegram token   GitHub token   jothe.db   internet   memory/   history/   uploads/
+#   telegram        -              yes              -           yes        yes         -          -          rw
+#   worker          -               -               -           yes         -         rw         rw          -
+#   runner         yes              -               -            -         yes        rw         ro         ro
+#   backup          -               -              yes           -         yes        ro         ro          -
 #
 #   telegram ──jothe.db (state volume)── worker ──runner.sock──▶ runner ──▶ claude
 #                                          ▲                                  │
@@ -66,6 +67,21 @@ services:
     volumes:
       - state:/state
       - ./data/uploads:/app/data/uploads                  # saves the files you send
+    networks: [outside]
+
+  backup:
+    # Pushes memory + history to your private GitHub repos (./setup step 4, optional).
+    # The only container with the GitHub token; it can only read the two folders.
+    <<: *common
+    build: { context: ., target: base }
+    command: ["python3", "backup.py"]
+    environment:
+      <<: *env
+      GITHUB_BACKUP_TOKEN: ${GITHUB_BACKUP_TOKEN:-}     # empty: backup is off
+      GITHUB_BACKUP_OWNER: ${GITHUB_BACKUP_OWNER:-}
+    volumes:
+      - ./data/memory:/backup/memory:ro
+      - ./data/history:/backup/history:ro
     networks: [outside]
 
 volumes:

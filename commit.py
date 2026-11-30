@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """
-Memory version history: every hour, commit data/memory/ (its own git repo) if it changed.
+Version history: every hour, commit data/memory/ and data/history/ (each its own git
+repo) if they changed. Memory gets an agent-written message; history a plain one.
 
     hourly     worker creates a system schedule '/commit' at COMMIT_CRON
     by hand    python3 commit.py       (queues a commit; the worker runs it)
 
 A fresh agent reviews the diff and writes the commit message; the harness runs git
 itself, so the agent never needs git (or Bash) permissions and can't rewrite history.
-If the repo has an `origin` remote, the commit is pushed there.
+The worker has no internet: backup.py (its own container) pushes the commits.
 
 See / undo changes:
     git -C data/memory log -p
     git -C data/memory revert <sha>
+    git -C data/history log --stat
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from datetime import datetime
 
 import db
 import memory
@@ -69,20 +73,27 @@ def commit(batch_id: str | None = None, model: str = COMMIT_MODEL) -> str:
     subprocess.run(["git", "-C", memory.MEMORY_DIR, "commit", "-q", "-F", "-"],
                    input=msg, text=True, check=True)
     sha = memory.git("rev-parse", "--short", "HEAD").strip()
-    result = f"Committed {sha}: {msg.splitlines()[0]}"
-    if "origin" in memory.git("remote").split():
-        try:
-            memory.git("push", "-q", "origin", "HEAD")
-            result += " (pushed)"
-        except RuntimeError as e:
-            result += f" (push failed: {str(e)[:120]})"
-    return result
+    return f"Committed {sha}: {msg.splitlines()[0]}"
+
+
+def commit_history() -> str:
+    """Commit new lines in the day logs. Created as a repo the first time."""
+    os.makedirs(memory.HISTORY_DIR, exist_ok=True)
+    git = lambda *a: memory.git(*a, repo=memory.HISTORY_DIR)  # noqa: E731
+    if not os.path.isdir(os.path.join(memory.HISTORY_DIR, ".git")):
+        git("init", "-q", "-b", "main")
+        log(f"History: created git repo in {memory.HISTORY_DIR}")
+    git("add", "-A")
+    if not git("status", "--porcelain").strip():
+        return "History: nothing to commit."
+    git("commit", "-q", "-m", f"History up to {datetime.now():%Y-%m-%d %H:%M}")
+    return f"History: committed {git('rev-parse', '--short', 'HEAD').strip()}"
 
 
 def run(conn, event) -> None:
     """Worker calls this for an event with kind='commit'."""
     try:
-        result = commit(event["batch_id"], event["model"] or COMMIT_MODEL)
+        result = commit(event["batch_id"], event["model"] or COMMIT_MODEL) + " " + commit_history()
     except Exception as e:
         status = db.fail(conn, event["id"], f"{type(e).__name__}: {e}")
         log(f"Memory commit failed -> {status}: {e}")

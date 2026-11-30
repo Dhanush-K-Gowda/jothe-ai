@@ -1,6 +1,6 @@
 # Two images from one file:
-#   base    python + git: telegram and worker (no Claude Code at all)
-#   runner  base + Claude Code: the only image that can run claude
+#   base    python + git: telegram, worker and backup (no Claude Code at all)
+#   runner  python + Claude Code: the only image that can run claude
 #
 #   docker compose build      (compose picks the target per service)
 
@@ -13,6 +13,8 @@ RUN apt-get update \
  && useradd --create-home --uid 1000 jothe \
  # Mounted folders belong to your Mac user, not to `jothe`: let git use them anyway.
  && git config --system --add safe.directory '*' \
+ # Who the hourly memory/history commits are by (a repo's own user.name still wins).
+ && git config --system user.name Jothe && git config --system user.email jothe@localhost \
  # Mount points created here, owned by jothe, so new named volumes inherit that owner.
  && mkdir -p /app/data /state /run/jothe \
  && chown jothe:jothe /app/data /state /run/jothe

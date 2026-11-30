@@ -96,7 +96,7 @@
 
 
 <header class="top"><span data-moon></span><h1>jothe</h1></header>
-<p class="tag mono">setup · three steps, each checked before anything is saved</p>
+<p class="tag mono">setup · three steps and an optional backup, each checked before anything is saved</p>
 <p class="kn">ಜೊತೆ <small>· with you</small></p>
 
 <section class="step" id="s-claude">
@@ -135,6 +135,24 @@
   <p class="msg" role="status"></p>
 </section>
 
+<section class="step" id="s-github">
+  <header><span class="no">04</span><h2>GitHub backup</h2><span class="state">optional</span></header>
+  <p class="already" hidden></p>
+  <p>Copy Jothe’s memory and chat history to two <b>private</b> GitHub repos, about a minute
+     after each hourly commit. Only Jothe’s backup container gets this token. Skip it if you like.</p>
+  <ol>
+    <li>Create two empty private repos on <a href="https://github.com/new" target="_blank" rel="noopener">github.com/new</a>:
+        <code>jothe-memory</code> and <code>jothe-history</code>.</li>
+    <li><a id="token-link" target="_blank" rel="noopener">Create a fine-grained token</a>.
+        Repository access: <i>Only select repositories</i>, pick those two.
+        Permissions: <i>Contents: Read and write</i> (the link sets it). Nothing else.</li>
+    <li>Paste it here.</li>
+  </ol>
+  <div class="row"><input id="github" type="password" placeholder="github_pat_…" autocomplete="off" spellcheck="false" aria-label="GitHub token"><button data-check="github">Check</button></div>
+  <div class="row" id="github-off" hidden><button class="quiet" data-check="github-off">Turn backup off</button></div>
+  <p class="msg" role="status"></p>
+</section>
+
 <button id="finish" disabled>Finish and start Jothe</button>
 <p class="foot">Nothing is saved until you press Finish. Secrets go only into .envrc.</p>
 </main>
@@ -143,16 +161,24 @@ const S = /*STATE*/null;
 const $ = (q, el = document) => el.querySelector(q);
 document.querySelectorAll("[data-moon]").forEach(el => el.replaceWith($("#moon").content.cloneNode(true)));
 
-const done = {claude: S.claude, telegram: S.telegram, chat: S.telegram, tz: false};
+const done = {claude: S.claude, telegram: S.telegram, chat: S.telegram, tz: false, github: !!S.github};
 function mark() {
   for (const [id, ok] of Object.entries({claude: done.claude, telegram: done.telegram && done.chat, tz: done.tz})) {
     $("#s-" + id).classList.toggle("done", !!ok);
     $("#s-" + id + " .state").textContent = ok ? "done" : "to do";
   }
+  $("#s-github").classList.toggle("done", !!done.github);
+  $("#s-github .state").textContent = done.github ? "on" : "optional";
+  $("#github-off").hidden = !done.github;
   $("#finish").disabled = !(done.claude && done.telegram && done.chat && done.tz);
 }
 if (S.claude) $("#s-claude .already").hidden = false;
 if (S.telegram) $("#s-telegram .already").hidden = false;
+if (S.github) {
+  $("#s-github .already").textContent = `On: backing up to github.com/${S.github}. Paste a new token only to replace it.`;
+  $("#s-github .already").hidden = false;
+}
+$("#token-link").href = S.token_url;
 $("#tz").value = S.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
 const text = {
@@ -160,6 +186,8 @@ const text = {
   telegram: ["Asking Telegram…", a => `✓ Your bot is @${a.bot}.`, "✗ Telegram doesn't know that token. Copy it again from BotFather."],
   chat:     ["Waiting for your message… (up to a minute)", a => `✓ Found ${a.name}. Jothe will only answer this chat.`, "✗ No message came. Send your bot a message, then press again."],
   tz:       ["Checking…", () => "✓ Saved.", "✗ Unknown timezone. Use a name like Asia/Kolkata or America/New_York."],
+  github:   ["Asking GitHub…", a => `✓ Backing up to github.com/${a.owner}: jothe-memory and jothe-history.`, "✗ That token didn't work."],
+  "github-off": ["…", () => "Backup will be off.", "✗ Couldn't turn it off."],
 };
 
 async function post(path, body) {
@@ -169,13 +197,16 @@ async function post(path, body) {
 }
 
 async function check(kind, button) {
-  const input = $("#" + kind);
+  const input = kind === "github-off" ? null : $("#" + kind);
   const msg = kind === "chat" ? $("#chat-msg") : $(".msg", button.closest(".step"));
   msg.className = "msg wait"; msg.textContent = text[kind][0];
   if (button) button.disabled = true;
   try {
-    const a = await post("/check/" + kind, {value: input ? input.value : ""});
-    done[kind] = a.ok;
+    const a = kind === "github-off" ? await post("/check/github", {off: true})
+                                    : await post("/check/" + kind, {value: input ? input.value : ""});
+    if (kind === "github-off") done.github = !a.ok;
+    else if (kind !== "github" || a.ok) done[kind] = a.ok;   // a bad new token keeps the old one
+    if (kind === "github" && a.ok) { input.value = ""; $("#s-github .already").hidden = true; }
     msg.className = "msg " + (a.ok ? "ok" : "bad");
     msg.textContent = a.ok ? text[kind][1](a) : (a.error ? "✗ " + a.error : text[kind][2]);
     if (kind === "telegram" && a.ok) {

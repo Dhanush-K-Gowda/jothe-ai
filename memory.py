@@ -17,7 +17,8 @@ How to keep memory (what to save, formats, the index rule) is in the agent's
 CLAUDE.md (data/agent-home/.claude/CLAUDE.md), which Claude Code loads itself.
 
 data/memory/ is its own git repo: commit.py commits it hourly with an agent-written
-message, so every memory change can be seen and undone.
+message, so every memory change can be seen and undone. data/history/ is one too
+(plain hourly commits), so backup.py can push both.
 
 Stdlib only, and no jothe_core import (jothe_core imports this).
 """
@@ -152,8 +153,8 @@ def check() -> tuple[list[str], list[str]]:
 
 # ---------- version history ----------
 
-def git(*args: str) -> str:
-    r = subprocess.run(["git", "-C", MEMORY_DIR, *args], capture_output=True, text=True)
+def git(*args: str, repo: str = MEMORY_DIR) -> str:
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout

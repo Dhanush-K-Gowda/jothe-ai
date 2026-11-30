@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up Jothe and start it.
 #
-#   ./setup          check Docker, ask three questions here in the terminal, start Jothe
+#   ./setup          check Docker, ask three questions (+ optional backup) here, start Jothe
 #   ./setup --web    the same questions as a page on http://127.0.0.1:8090
 #   ./setup token    get a Claude token: runs `claude setup-token` in Jothe's runner image,
 #                    so you don't need Claude Code installed
