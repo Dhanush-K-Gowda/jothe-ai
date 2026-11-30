@@ -8,8 +8,9 @@ Jothe Telegram bridge: the telegram source AND the telegram sender, in one proce
 
 - Receiver: long-polls getUpdates and enqueues messages from YOUR chat only. Photos and
   documents are downloaded to data/uploads/<date>/ and the message carries their path.
+  Taps on [Approve]/[Deny] (callback_query) decide the matching approvals row.
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
-  message in that run) and marks them sent. Reacts 👀 to a message once the worker
+  message in that run) and marks them sent; approval rows get the two buttons. Reacts 👀 to a message once the worker
   picks it up, and shows "typing..." while Jothe works.
 
 Setup (see README): put TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID in .envrc.
@@ -200,7 +201,7 @@ def receiver(stop: threading.Event) -> None:
             # Long poll: Telegram holds the request open until a message arrives
             # (or LONG_POLL_SECS pass), so this is near-instant without hammering the API.
             updates = api("getUpdates", http_timeout=LONG_POLL_SECS + 10, offset=offset,
-                          timeout=LONG_POLL_SECS, allowed_updates=["message"])
+                          timeout=LONG_POLL_SECS, allowed_updates=["message", "callback_query"])
         except TelegramError as e:
             log(f"Receive error: {e}")
             if e.permanent and "Unauthorized" in str(e):
@@ -211,11 +212,13 @@ def receiver(stop: threading.Event) -> None:
             continue
 
         for upd in updates:
-            if "message" in upd:
-                try:
+            try:
+                if "message" in upd:
                     handle_message(conn, upd["message"])
-                except Exception as e:
-                    log(f"Failed to handle update {upd['update_id']}: {e}")
+                elif "callback_query" in upd:
+                    handle_button(conn, upd["callback_query"])
+            except Exception as e:
+                log(f"Failed to handle update {upd['update_id']}: {e}")
             # Confirm the update (Telegram won't resend it) only after it's in the DB.
             offset = upd["update_id"] + 1
             save_offset(offset)
@@ -251,12 +254,47 @@ def reply_target(conn, batch_id: str | None) -> tuple[str, int | None]:
 
 def send_reply(conn, row) -> None:
     chat_id, reply_to = reply_target(conn, row["batch_id"])
-    for i, chunk in enumerate(split_text(row["text"])):
+    chunks = split_text(row["text"])
+    for i, chunk in enumerate(chunks):
         params = {"chat_id": chat_id, "text": chunk}
         if reply_to and i == 0:
             params["reply_parameters"] = {"message_id": reply_to,
                                           "allow_sending_without_reply": True}
+        if row["approval_id"] and i == len(chunks) - 1:
+            params["reply_markup"] = buttons(row["approval_id"])
         api("sendMessage", **params)
+
+
+# ---------- approvals ----------
+
+def buttons(approval_id: int) -> dict:
+    """callback_data comes back to us when tapped: "approve:<id>" / "deny:<id>"."""
+    return {"inline_keyboard": [[
+        {"text": "✅ Approve", "callback_data": f"approve:{approval_id}"},
+        {"text": "❌ Deny", "callback_data": f"deny:{approval_id}"}]]}
+
+
+def handle_button(conn, cq: dict) -> None:
+    """A tap on [Approve]/[Deny]. Only from YOUR chat; the first answer wins."""
+    msg = cq.get("message") or {}
+    chat_id = str(msg.get("chat", {}).get("id", ""))
+    action, _, raw_id = (cq.get("data") or "").partition(":")
+    if chat_id != ALLOWED_CHAT or action not in ("approve", "deny") or not raw_id.isdigit():
+        api("answerCallbackQuery", callback_query_id=cq["id"], text="Not allowed.")
+        log(f"Ignored button from chat {chat_id}")
+        return
+    approval_id = int(raw_id)
+    if db.decide(conn, approval_id, "allowed" if action == "approve" else "denied"):
+        result = "✅ Approved" if action == "approve" else "❌ Denied"
+        log(f"Approval #{approval_id}: {result}")
+    else:
+        result = f"Already {db.approval_status(conn, approval_id) or 'gone'}"
+    api("answerCallbackQuery", callback_query_id=cq["id"], text=result)
+    try:  # swap the buttons for the outcome, so old prompts can't be tapped again
+        api("editMessageText", chat_id=chat_id, message_id=msg["message_id"],
+            text=f"{msg.get('text', '')}\n\n{result}")
+    except TelegramError as e:
+        log(f"Could not update approval message: {e}")
 
 
 def ack(busy: list, acked: set[int]) -> None:

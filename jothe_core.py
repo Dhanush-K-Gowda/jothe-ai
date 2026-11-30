@@ -87,7 +87,9 @@ def agent_env(home: str) -> dict:
     auto-memory OFF, so data/memory is the only memory system (no second one
     quietly growing under agent-home/.claude/projects/*/memory).
     """
-    return {**os.environ, "HOME": home, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    # MCP_TOOL_TIMEOUT (ms): the approve tool waits up to 10 min for a tap, so give it 15.
+    return {**os.environ, "HOME": home, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "MCP_TOOL_TIMEOUT": str(15 * 60 * 1000)}
 
 
 def log(msg: str) -> None:
@@ -334,8 +336,11 @@ def mcp_args(batch_id: str | None) -> list[str]:
     Give claude Jothe's own tools (timers, send_message, ...).
       local:  claude starts mcp_server.py itself (stdio); JOTHE_BATCH_ID says which run.
       runner: claude calls the worker's HTTP server; the batch id rides in a header.
-    --allowedTools pre-approves every tool of that server (-p can't ask), plus
-    reading/writing data/memory/ and nothing else on disk.
+    --allowedTools pre-approves every tool of that server, plus reading/writing
+    data/memory/. Everything else follows agent-home/.claude/settings.json:
+        allow -> runs     deny -> refused     ask, or on no list -> the approve tool
+        asks the person on Telegram ([Approve] [Deny]) and claude waits for the answer.
+    approve itself is hidden from the model (disallowed), so only Claude Code calls it.
     """
     if use_runner():
         server = {"type": "http", "url": MCP_URL,
@@ -345,8 +350,9 @@ def mcp_args(batch_id: str | None) -> list[str]:
         server = {"command": sys.executable, "args": [MCP_SERVER],
                   "env": {"JOTHE_BATCH_ID": batch_id or ""}}
     return ["--mcp-config", json.dumps({"mcpServers": {"jothe": server}}),
+            "--permission-prompt-tool", "mcp__jothe__approve",
             "--allowedTools", "mcp__jothe", *memory.allowed_tools(),
-            "--disallowedTools", *memory.disallowed_tools()]
+            "--disallowedTools", "mcp__jothe__approve", *memory.disallowed_tools()]
 
 
 def build_prompt(messages: list[str]) -> str:

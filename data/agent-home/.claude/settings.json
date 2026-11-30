@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [],
+    "ask": [
+      "mcp__jothe__cancel_timer",
+      "WebFetch",
+      "WebSearch"
+    ],
+    "deny": [
+      "Bash",
+      "NotebookEdit"
+    ]
+  }
+}

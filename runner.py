@@ -47,8 +47,9 @@ DEFAULT_SOCKET = os.path.join(BASE_DIR, "data", "runner", "runner.sock")
 
 # Anyone who can open the socket can run claude, so at least don't let them run it
 # with permission checks off. (The real guard is who can reach the socket at all.)
+# Anything that could switch off or replace the rules in agent-home/.claude/settings.json.
 FORBIDDEN_ARGS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
-                  "bypassPermissions"}
+                  "bypassPermissions", "--permission-mode", "--settings", "--setting-sources"}
 
 
 def socket_path() -> str:
@@ -139,7 +140,8 @@ def _check(header: dict) -> list[str]:
     args = header.get("args")
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ValueError("args must be a list of strings")
-    bad = FORBIDDEN_ARGS.intersection(args)
+    # "--settings=x" is the same flag as "--settings x"
+    bad = FORBIDDEN_ARGS.intersection(a.split("=", 1)[0] for a in args)
     if bad:
         raise ValueError(f"refused: {', '.join(sorted(bad))}")
     return args

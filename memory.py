@@ -37,6 +37,7 @@ INDEX = os.path.join(MEMORY_DIR, "index.md")
 HISTORY_DIR = os.path.join(BASE_DIR, "data", "history")
 UPLOADS_DIR = os.path.join(BASE_DIR, "data", "uploads")     # files sent on Telegram (read-only)
 AGENT_CLAUDE_MD = os.path.join(BASE_DIR, "data", "agent-home", ".claude", "CLAUDE.md")
+AGENT_SETTINGS = os.path.join(BASE_DIR, "data", "agent-home", ".claude", "settings.json")  # allow/ask/deny
 
 # Both files are loaded into every run, so every character costs on every run.
 LIMITS = {"instructions.md": 2000, "index.md": 3000}   # characters (~4 per token)
@@ -97,7 +98,8 @@ def allowed_tools() -> list[str]:
 
 def disallowed_tools() -> list[str]:
     """Deny always wins over allow: history, uploads and the agent's own rules are not editable."""
-    paths = ["/" + HISTORY_DIR + "/**", "/" + UPLOADS_DIR + "/**", "/" + AGENT_CLAUDE_MD]
+    paths = ["/" + HISTORY_DIR + "/**", "/" + UPLOADS_DIR + "/**", "/" + AGENT_CLAUDE_MD,
+             "/" + AGENT_SETTINGS]
     return [f"{tool}({p})" for p in paths for tool in ("Edit", "Write")]
 
 

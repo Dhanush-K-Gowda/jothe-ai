@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     status      TEXT    NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'sent', 'failed')),
     batch_id    TEXT,                             -- the run that produced it -> events.batch_id
+    approval_id INTEGER,                          -- set: send with [Approve] [Deny] buttons
     error       TEXT,                             -- delivery error
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
     sent_at     TEXT
@@ -89,6 +90,18 @@ CREATE TABLE IF NOT EXISTS timers (
 
 -- The worker asks "active timers due now" every tick.
 CREATE INDEX IF NOT EXISTS idx_timers_status_fire ON timers (status, next_fire_at);
+
+-- A tool call waiting for the person's yes/no (Telegram buttons). See mcp_server.approve.
+CREATE TABLE IF NOT EXISTS approvals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id    TEXT,                             -- the run that wants to use the tool
+    tool        TEXT    NOT NULL,                 -- e.g. mcp__jothe__cancel_timer, WebFetch
+    input       TEXT    NOT NULL,                 -- JSON of the tool's arguments
+    status      TEXT    NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'allowed', 'denied', 'expired')),
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
+    decided_at  TEXT
+);
 """
 
 
@@ -124,6 +137,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
     if "meta" not in cols:
         conn.execute("ALTER TABLE events ADD COLUMN meta TEXT")
+    if "approval_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}:
+        conn.execute("ALTER TABLE outbox ADD COLUMN approval_id INTEGER")
     if "response" in cols:
         # Replies moved to the outbox. Copy old ones over (one per run) before dropping,
         # so no history is lost. They were already shown, so mark them 'sent'.
@@ -250,6 +265,35 @@ def add_outbox(conn: sqlite3.Connection, channel: str, text: str, batch_id: str 
                         (channel, text, batch_id)).lastrowid
 
 
+def ask_approval(conn: sqlite3.Connection, channel: str, text: str, batch_id: str | None,
+                 tool: str, tool_input: dict) -> int:
+    """New pending approval + the outbox message that carries its buttons. Returns its id."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        approval_id = conn.execute(
+            "INSERT INTO approvals (batch_id, tool, input) VALUES (?, ?, ?)",
+            (batch_id, tool, json.dumps(tool_input))).lastrowid
+        conn.execute("INSERT INTO outbox (channel, text, batch_id, approval_id) VALUES (?, ?, ?, ?)",
+                     (channel, text, batch_id, approval_id))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return approval_id
+
+
+def decide(conn: sqlite3.Connection, approval_id: int, status: str) -> bool:
+    """allowed / denied / expired. Only a pending one can change: the first answer wins."""
+    return conn.execute(
+        "UPDATE approvals SET status = ?, decided_at = datetime('now') "
+        "WHERE id = ? AND status = 'pending'", (status, approval_id)).rowcount == 1
+
+
+def approval_status(conn: sqlite3.Connection, approval_id: int) -> str | None:
+    row = conn.execute("SELECT status FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+    return row["status"] if row else None
+
+
 def outbox_for_batch(conn: sqlite3.Connection, batch_id: str, channel: str) -> list[sqlite3.Row]:
     """Everything a run sent to a channel: send_message updates first, final reply last."""
     return conn.execute(
@@ -304,6 +348,9 @@ def reset_stuck(conn: sqlite3.Connection) -> int:
     (crash, Ctrl-C). Put it back in the queue. Returns how many were reset.
     """
     cur = conn.execute("UPDATE events SET status = 'pending' WHERE status = 'processing'")
+    # Nobody waits for approvals from before the restart: tapping them later does nothing.
+    conn.execute("UPDATE approvals SET status = 'expired', decided_at = datetime('now') "
+                 "WHERE status = 'pending'")
     return cur.rowcount
 
 

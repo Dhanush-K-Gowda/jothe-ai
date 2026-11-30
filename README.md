@@ -50,6 +50,10 @@ framework, no pip install: just the Python standard library and SQLite.
   was missed, fixes what changed, merges duplicates.
 - **Recall log**: every exchange in a daily markdown file the agent can grep but not edit,
   with secrets masked.
+- **Files**: send a photo, PDF or text file on Telegram (add a caption to say what you want).
+  It's saved to `data/uploads/` and Jothe reads it.
+- **Asks before risky actions**: tools on an "ask" list send you **[Approve] [Deny]** buttons on
+  Telegram and wait for your tap. A "deny" list blocks tools outright (there's no shell).
 - **Versioned memory**: hourly commits with agent-written messages, so every change can be seen and undone.
 - **Sandboxed**: three Docker containers. Only the runner has the Claude login, and it has no
   database or Telegram token; the worker has no internet. Your personal `~/.claude` is untouched.
@@ -369,14 +373,79 @@ git -C data/memory remote add origin git@github.com:<you>/jothe-memory.git
 
 </details>
 
+<details>
+<summary><b>Files you send</b></summary>
+
+<br>
+
+```
+photo / PDF / text ──▶ telegram: getFile + download ──▶ data/uploads/2026-11-30/080832-photo.jpg
+                                                         │
+event: "<your caption>\n\n[Attached: <path> · image/jpeg · 120 KB]"   ──▶ Jothe opens it with Read
+```
+
+- Telegram lets bots download up to 20 MB; bigger files get a reply saying so.
+- File names are cleaned up (no slashes, quotes or shell characters) but other scripts like
+  Kannada are kept.
+- Uploads are read-only for Jothe (a `deny` rule, and a `:ro` mount in Docker). It saves
+  what matters to memory instead, plus the path.
+- `data/uploads/` is git-ignored: your files never go in the repo.
+
+</details>
+
+<details>
+<summary><b>Permissions and approvals</b></summary>
+
+<br>
+
+Every tool call is checked against `data/agent-home/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [],
+    "ask":  ["mcp__jothe__cancel_timer", "WebFetch", "WebSearch"],
+    "deny": ["Bash", "NotebookEdit"]
+  }
+}
+```
+
+| Rule | What happens |
+|---|---|
+| `allow` (plus memory read/write and Jothe's own tools, given by the worker) | runs |
+| `deny` | refused; you're never asked |
+| `ask`, or on no list at all | you get the buttons; Jothe waits |
+
+`ask` beats `allow`, and `deny` beats both. How the buttons work:
+
+```
+claude ── wants cancel_timer ──▶ Claude Code sees "ask" ──▶ calls mcp__jothe__approve (--permission-prompt-tool)
+                                                               │  worker: approvals row + outbox row
+Telegram ◀── "🔐 Jothe wants to use cancel_timer" [✅ Approve] [❌ Deny]
+   tap ──▶ telegram: callback_query ──▶ approvals.status = allowed | denied
+                                                               │  approve() sees it (polls every 1s)
+claude ◀── {"behavior":"allow"} / {"behavior":"deny"} ─────────┘
+```
+
+- No tap within 10 minutes counts as Deny. Approvals left over from before a restart expire.
+- Only taps from your chat count, and the first tap wins.
+- The model can't call `approve` itself (it's on its deny list), so it can't flood you.
+- `settings.json` is mounted read-only in the runner and Jothe can't edit it. The runner also
+  refuses `--settings`, `--setting-sources`, `--permission-mode` and `--dangerously-skip-permissions`,
+  so the worker can't swap the rules.
+- Change the lists, then `docker compose restart runner`. Tool names: `Bash(git push:*)`,
+  `WebFetch(domain:example.com)`, `mcp__jothe__<tool>`.
+
+</details>
+
 ## Project layout
 
 ```
 jothe_core.py      install Claude, sessions, run_turn (batch + steering), run_task
 runner.py          runs claude for the worker over a Unix socket (runner container)
 worker.py          the loop: timers → claim → run → outbox → history
-db.py              SQLite: events, outbox, timers
-telegram.py        Telegram receiver + sender
+db.py              SQLite: events, outbox, timers, approvals
+telegram.py        Telegram receiver + sender, file downloads, approval buttons
 console.py         terminal sender
 enqueue.py         send a message from the CLI
 run_claude.py      one-off prompt, no queue
@@ -392,21 +461,23 @@ compose.yaml       the three containers, their volumes, networks and tokens
 data/
 ├── agent-home/.claude/
 │   ├── CLAUDE.md               who Jothe is, how it keeps memory      (in git)
+│   ├── settings.json           allow / ask / deny rules for tools      (in git)
 │   └── skills/dreaming/        the dreaming skill                      (in git)
 ├── memory/                     long-term memory, its own git repo      (personal)
 ├── history/                    daily logs                              (personal)
+├── uploads/                    files you sent on Telegram              (personal)
 └── jothe.db                    queue, outbox, timers  (personal; Docker: jothe_state volume)
 ```
 
 ## Configuring the agent
 
-`data/agent-home/.claude/` is the agent's user-level Claude Code config: add skills,
-subagents, slash commands, or a `settings.json`. In `-p` mode nothing can ask for
-permission, so Jothe gets exactly the access it's granted up front: its MCP tools, its
-memory folder, and read access to history. To give it more:
+`data/agent-home/.claude/` is the agent's user-level Claude Code config: `CLAUDE.md`,
+skills, subagents, slash commands, and `settings.json`. The worker grants its MCP tools,
+its memory folder, and read access to history and uploads; `settings.json` decides
+everything else (see *Permissions and approvals*). To stop being asked about web searches:
 
 ```json
-{ "permissions": { "allow": ["Bash(git status)", "WebSearch"] } }
+{ "permissions": { "allow": ["WebSearch"], "ask": ["mcp__jothe__cancel_timer", "WebFetch"], "deny": ["Bash", "NotebookEdit"] } }
 ```
 
 ## Troubleshooting
@@ -419,6 +490,7 @@ memory folder, and read access to history. To give it more:
 | `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` missing from `.envrc`. |
 | `.envrc:2: command not found` | The token wrapped onto two lines. Rewrite it with the `printf … pbpaste` command. |
 | `CERTIFICATE_VERIFY_FAILED` (python.org Python on macOS) | Run *Install Certificates.command*, or `pip install --user certifi` and `export SSL_CERT_FILE=$(python3 -m certifi)` in `.envrc`. |
+| No approval buttons, Jothe waits 10 min then gives up | The telegram container is down, or the run came from the terminal: buttons only go to Telegram. |
 | Telegram message ignored | Your chat id isn't `TELEGRAM_ALLOWED_CHAT_ID`; the log prints the right one. |
 | `'claude' was not found` after install (no Docker) | Add `~/.local/bin` to `PATH`. |
 
@@ -427,7 +499,8 @@ memory folder, and read access to history. To give it more:
 - No semantic search: an index plus grep works while memory is small, and the size limits keep it small.
 - One worker, one person. Timers and dreams wait for the current run to finish.
 - Memory saved during the day can be untidy until that night's dream.
-- Text only on Telegram for now.
+- Telegram: text, photos, PDFs and text files. No voice notes yet.
+- Approvals only work on Telegram. A run started from the terminal waits 10 minutes, then gets a no.
 
 ## Credits
 

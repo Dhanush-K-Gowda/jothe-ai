@@ -18,7 +18,8 @@ Claude Code starts this process itself (worker passes --mcp-config), one per run
 JOTHE_BATCH_ID in the env tells us which run we belong to, so we know the channel
 (telegram/cli) replies and timers should go to.
 
-Tools: send_message, set_followup, create_schedule, list_timers, cancel_timer.
+Tools: send_message, set_followup, create_schedule, list_timers, cancel_timer,
+handled_since, and approve (not for the model: Claude Code calls it to ask permission).
 
 Two transports, same handlers:
     stdio   claude starts this file itself (claude runs next to the database)
@@ -42,6 +43,7 @@ import json
 import os
 import sys
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta
@@ -160,6 +162,50 @@ def cancel_timer(timer_id: int) -> str:
     return f"timer #{timer_id} cancelled"
 
 
+APPROVAL_WAIT_SECS = 10 * 60   # no answer in time = no
+APPROVAL_CHANNEL = "telegram"   # buttons only exist there; elsewhere it just times out
+APPROVAL_POLL_SECS = 1.0
+
+
+def _describe_call(tool: str, tool_input: dict) -> str:
+    """What the person sees: the tool and each argument, trimmed."""
+    name = tool.removeprefix("mcp__jothe__")
+    lines = [f"🔐 Jothe wants to use {name}"]
+    for key, value in tool_input.items():
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        lines.append(f"{key}: {text[:400] + ' …' if len(text) > 400 else text}")
+    lines.append(f"\nNo answer in {APPROVAL_WAIT_SECS // 60} min = Deny.")
+    return "\n".join(lines)[:3500]
+
+
+def approve(tool_name: str, input: dict, tool_use_id: str | None = None) -> str:
+    """
+    Claude Code's permission prompt (--permission-prompt-tool). Called when a tool is on
+    the "ask" list in settings.json or on no list at all. Blocks this request until the
+    person taps a button or the wait runs out. The answer is JSON Claude Code reads:
+        {"behavior": "allow", "updatedInput": {...}}  or  {"behavior": "deny", "message": "..."}
+    """
+    c = conn()
+    approval_id = db.ask_approval(c, APPROVAL_CHANNEL, _describe_call(tool_name, input),
+                                  _batch.get(), tool_name, input)
+    log(f"Approval #{approval_id}: waiting for the person ({tool_name})")
+    deadline = time.monotonic() + APPROVAL_WAIT_SECS
+    status = "pending"
+    while status == "pending" and time.monotonic() < deadline:
+        time.sleep(APPROVAL_POLL_SECS)
+        status = db.approval_status(c, approval_id)
+    if status == "pending":
+        # Expire it, unless a tap landed in the last moment: then that answer counts.
+        status = "expired" if db.decide(c, approval_id, "expired") else db.approval_status(c, approval_id)
+    log(f"Approval #{approval_id}: {status}")
+    if status == "allowed":
+        return json.dumps({"behavior": "allow", "updatedInput": input})
+    why = ("The person denied it." if status == "denied" else
+           f"The person didn't answer within {APPROVAL_WAIT_SECS // 60} minutes.")
+    return json.dumps({"behavior": "deny",
+                       "message": f"{why} Don't retry; tell them what you wanted to do."})
+
+
 REPLY_LIMIT = 800   # chars of each reply shown: enough for context, not a transcript
 
 
@@ -236,11 +282,19 @@ def tool_specs() -> list[dict]:
          "description": "Cancel a follow-up or schedule by id (from list_timers).",
          "inputSchema": {"type": "object", "properties": {
              "timer_id": {"type": "integer"}}, "required": ["timer_id"]}},
+
+
+        {"name": "approve",
+         "description": "Internal: Claude Code uses this to ask the person for permission. "
+                        "Never call it yourself.",
+         "inputSchema": {"type": "object", "properties": {
+             "tool_name": {"type": "string"}, "input": {"type": "object"},
+             "tool_use_id": {"type": "string"}}, "required": ["tool_name", "input"]}},
     ]
 
 
 TOOLS = {f.__name__: f for f in (send_message, set_followup, create_schedule,
-                                 list_timers, cancel_timer, handled_since)}
+                                 list_timers, cancel_timer, handled_since, approve)}
 
 
 # ---------- JSON-RPC plumbing ----------

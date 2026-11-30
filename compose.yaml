@@ -33,6 +33,7 @@ services:
       - ./data/uploads:/app/data/uploads:ro               # files you sent: read, never change
       - ./data/agent-home:/app/data/agent-home            # sessions, claude's own state
       - ./data/agent-home/.claude/CLAUDE.md:/app/data/agent-home/.claude/CLAUDE.md:ro
+      - ./data/agent-home/.claude/settings.json:/app/data/agent-home/.claude/settings.json:ro   # allow/ask/deny
       - ./data/agent-home/.claude/skills:/app/data/agent-home/.claude/skills:ro
     networks: [inner, outside]    # outside: to reach Anthropic
 
