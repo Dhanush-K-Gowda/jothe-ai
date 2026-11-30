@@ -6,7 +6,8 @@ Jothe Telegram bridge: the telegram source AND the telegram sender, in one proce
                                                      │ worker.py
     Telegram ◀──sendMessage── sender loop ◀── outbox (channel='telegram')
 
-- Receiver: long-polls getUpdates and enqueues text messages from YOUR chat only.
+- Receiver: long-polls getUpdates and enqueues messages from YOUR chat only. Photos and
+  documents are downloaded to data/uploads/<date>/ and the message carries their path.
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
   message in that run) and marks them sent. Reacts 👀 to a message once the worker
   picks it up, and shows "typing..." while Jothe works.
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -31,6 +33,7 @@ import urllib.request
 import db
 import dream
 from jothe_core import STATE_DIR, log
+from memory import UPLOADS_DIR
 
 SOURCE = "telegram"
 OFFSET_FILE = os.path.join(STATE_DIR, "telegram_offset")
@@ -38,6 +41,9 @@ LONG_POLL_SECS = 25         # getUpdates waits up to this long for new messages
 SEND_POLL_SECS = 1          # how often the sender checks the outbox
 TYPING_EVERY_SECS = 4       # Telegram's "typing..." lasts ~5s, so refresh before it fades
 MAX_MESSAGE_CHARS = 4096    # Telegram's limit per message
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024   # Bot API getFile limit
+# Types Claude's Read tool opens itself. Anything else is stored, and Jothe is told it can't open it.
+READABLE = ("application/pdf", "image/", "text/", "application/json")
 ACK_EMOJI = "👀"            # reaction when the worker picks a message up (must be in Telegram's allowed list)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -76,6 +82,57 @@ def api(method: str, http_timeout: float = 30, **params) -> dict | list:
     return body["result"]
 
 
+# ---------- uploads ----------
+
+def _human(n: int) -> str:
+    return f"{n / 1024 / 1024:.1f} MB" if n >= 1024 * 1024 else f"{max(1, n // 1024)} KB"
+
+
+def _safe_name(name: str) -> str:
+    """'My report (final).pdf' -> 'My-report-final.pdf': no path tricks, no spaces, no leading dot."""
+    base = os.path.basename(name)
+    # Replace only what's risky (whitespace, slashes, control and shell-ish chars) and
+    # keep everything else, so ಜೊತೆ.pdf survives (its vowel signs aren't \w).
+    base = re.sub(r'[\s/\\\x00-\x1f:*?"<>|()\[\]{}$`\'&;]+', "-", base)
+    base = re.sub(r"-+\.", ".", base).strip("-.")
+    return base[:80] or "file"
+
+
+def attachment(msg: dict) -> tuple[str, str, str, int] | None:
+    """(file_id, filename, mime, size) of a photo/document in the message, or None."""
+    if msg.get("photo"):
+        p = msg["photo"][-1]                     # sizes are smallest -> largest
+        return p["file_id"], f"photo-{msg['message_id']}.jpg", "image/jpeg", p.get("file_size", 0)
+    if msg.get("document"):
+        d = msg["document"]
+        return (d["file_id"], d.get("file_name") or f"file-{msg['message_id']}",
+                d.get("mime_type") or "application/octet-stream", d.get("file_size", 0))
+    return None
+
+
+def download(file_id: str, filename: str) -> str:
+    """Fetch a file from Telegram into data/uploads/YYYY-MM-DD/. Returns its path."""
+    info = api("getFile", file_id=file_id)
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}"   # never log: has token
+    day = time.strftime("%Y-%m-%d")
+    folder = os.path.join(UPLOADS_DIR, day)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{time.strftime('%H%M%S')}-{_safe_name(filename)}")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as resp, open(path, "wb") as f:
+            while chunk := resp.read(1 << 16):
+                f.write(chunk)
+    except (urllib.error.URLError, OSError) as e:
+        raise TelegramError(f"download failed: {type(e).__name__}", permanent=False)
+    return path
+
+
+def describe(path: str, mime: str, size: int) -> str:
+    """The line Jothe sees for an attachment."""
+    note = "" if mime.startswith(READABLE) else " · you can't open this type yet, say so"
+    return f"[Attached: {path} · {mime} · {_human(size)}{note}]"
+
+
 # ---------- receiver ----------
 
 def load_offset() -> int:
@@ -101,9 +158,26 @@ def handle_message(conn, msg: dict) -> None:
             f"If this is you, set TELEGRAM_ALLOWED_CHAT_ID={chat_id} in .envrc and restart.")
         return
 
-    text = msg.get("text")
+    text = msg.get("text") or msg.get("caption") or ""
+    att = attachment(msg)
+    if att:
+        file_id, filename, mime, size = att
+        if size > MAX_DOWNLOAD_BYTES:
+            api("sendMessage", chat_id=chat_id, reply_parameters={"message_id": msg["message_id"]},
+                text=f"That file is {_human(size)}; Telegram only lets bots download up to 20 MB.")
+            return
+        try:
+            path = download(file_id, filename)
+        except TelegramError as e:
+            log(f"Upload failed: {e}")
+            api("sendMessage", chat_id=chat_id, reply_parameters={"message_id": msg["message_id"]},
+                text="I couldn't download that file. Please send it again.")
+            return
+        size = size or os.path.getsize(path)
+        log(f"Saved upload {os.path.relpath(path, UPLOADS_DIR)} ({mime}, {_human(size)})")
+        text = (text or "(sent a file without a message)") + "\n\n" + describe(path, mime, size)
     if not text:
-        api("sendMessage", chat_id=chat_id, text="I can only read text messages for now.")
+        api("sendMessage", chat_id=chat_id, text="I can read text, photos and files for now.")
         return
     if text.strip() == "/start":
         api("sendMessage", chat_id=chat_id, text="Jothe is here. Send me anything.")

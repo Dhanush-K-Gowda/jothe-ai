@@ -35,6 +35,7 @@ NODES_DIR = os.path.join(MEMORY_DIR, "nodes")
 INSTRUCTIONS = os.path.join(MEMORY_DIR, "instructions.md")
 INDEX = os.path.join(MEMORY_DIR, "index.md")
 HISTORY_DIR = os.path.join(BASE_DIR, "data", "history")
+UPLOADS_DIR = os.path.join(BASE_DIR, "data", "uploads")     # files sent on Telegram (read-only)
 AGENT_CLAUDE_MD = os.path.join(BASE_DIR, "data", "agent-home", ".claude", "CLAUDE.md")
 
 # Both files are loaded into every run, so every character costs on every run.
@@ -79,7 +80,8 @@ def system_prompt() -> str:
     ensure()
     return (f"# Your memory\n\n"
             f"Memory folder: {MEMORY_DIR}\n"
-            f"History folder (read-only): {HISTORY_DIR}\n\n"
+            f"History folder (read-only): {HISTORY_DIR}\n"
+            f"Uploads folder (read-only, files the person sent): {UPLOADS_DIR}\n\n"
             f"## instructions.md (standing orders)\n\n{_read(INSTRUCTIONS).strip()}\n\n"
             f"## index.md\n\n{_read(INDEX).strip()}\n")
 
@@ -87,17 +89,16 @@ def system_prompt() -> str:
 def allowed_tools() -> list[str]:
     """
     Permission rules for -p mode (it can't ask). `//` = absolute path.
-    Memory: read + write. History: read only.
+    Memory: read + write. History and uploads: read only.
     """
-    mem, hist = "/" + MEMORY_DIR + "/**", "/" + HISTORY_DIR + "/**"
-    return [f"Read({mem})", f"Edit({mem})", f"Write({mem})", f"Read({hist})"]
+    mem, hist, up = ("/" + d + "/**" for d in (MEMORY_DIR, HISTORY_DIR, UPLOADS_DIR))
+    return [f"Read({mem})", f"Edit({mem})", f"Write({mem})", f"Read({hist})", f"Read({up})"]
 
 
 def disallowed_tools() -> list[str]:
-    """Deny always wins over allow: history and the agent's own rules are not editable."""
-    hist = "/" + HISTORY_DIR + "/**"
-    md = "/" + AGENT_CLAUDE_MD
-    return [f"Edit({hist})", f"Write({hist})", f"Edit({md})", f"Write({md})"]
+    """Deny always wins over allow: history, uploads and the agent's own rules are not editable."""
+    paths = ["/" + HISTORY_DIR + "/**", "/" + UPLOADS_DIR + "/**", "/" + AGENT_CLAUDE_MD]
+    return [f"{tool}({p})" for p in paths for tool in ("Edit", "Write")]
 
 
 # ---------- checks ----------

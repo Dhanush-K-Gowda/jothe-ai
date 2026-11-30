@@ -2,10 +2,10 @@ name: jothe
 
 # Jothe in three containers. Each one gets only what it needs:
 #
-#              Claude login   Telegram token   jothe.db   internet   memory/   history/
-#   telegram        -              yes           yes        yes         -          -
-#   worker          -               -            yes         -         rw         rw
-#   runner         yes              -             -         yes        rw         ro
+#              Claude login   Telegram token   jothe.db   internet   memory/   history/   uploads/
+#   telegram        -              yes           yes        yes         -          -          rw
+#   worker          -               -            yes         -         rw         rw          -
+#   runner         yes              -             -         yes        rw         ro         ro
 #
 #   telegram ──jothe.db (state volume)── worker ──runner.sock──▶ runner ──▶ claude
 #                                          ▲                                  │
@@ -30,6 +30,7 @@ services:
       - sock:/run/jothe
       - ./data/memory:/app/data/memory                    # the agent edits its memory
       - ./data/history:/app/data/history:ro               # recall only: the OS blocks writes
+      - ./data/uploads:/app/data/uploads:ro               # files you sent: read, never change
       - ./data/agent-home:/app/data/agent-home            # sessions, claude's own state
       - ./data/agent-home/.claude/CLAUDE.md:/app/data/agent-home/.claude/CLAUDE.md:ro
       - ./data/agent-home/.claude/skills:/app/data/agent-home/.claude/skills:ro
@@ -60,6 +61,7 @@ services:
       TELEGRAM_ALLOWED_CHAT_ID: ${TELEGRAM_ALLOWED_CHAT_ID:-}   # empty: logs your chat id, serves no one
     volumes:
       - state:/state
+      - ./data/uploads:/app/data/uploads                  # saves the files you send
     networks: [outside]
 
 volumes:
