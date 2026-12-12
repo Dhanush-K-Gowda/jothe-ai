@@ -45,7 +45,7 @@ LIMITS = {"instructions.md": 2000, "index.md": 3000}   # characters (~4 per toke
 
 INSTRUCTIONS_HEADER = "# Standing orders\n\n"
 INDEX_HEADER = "# Memory index\n\n"
-LINK_RE = re.compile(r"\(nodes/([A-Za-z0-9_-]+)\.md\)")
+LINK_RE = re.compile(r"\(nodes/([^)/]+)\.md\)")   # any name os.listdir can return, not just [A-Za-z0-9_-]
 
 
 def _log(msg: str) -> None:
