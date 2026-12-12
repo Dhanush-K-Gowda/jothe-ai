@@ -38,6 +38,10 @@ from jothe_core import (DEFAULT_MODEL, MCP_BIND, MCP_TOKEN, ensure_claude, log,
                          run_turn, use_runner)
 
 IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
+# What the person gets when a run gives up. No error text: the outbox goes straight to
+# their chat, and an upstream error can carry a token, a path or worse. The log has it.
+FAILED_NOTE = (f"I couldn't finish that one after {db.MAX_ATTEMPTS} tries. "
+               "Try again, or ask me to look at the log.")
 
 
 def run(conn, events) -> None:
@@ -76,9 +80,18 @@ def run(conn, events) -> None:
             f"-> outbox {out_ids}")
     else:
         # The events shared one run, so they're retried together (next claim merges them again).
+        failed: dict[str, int] = {}   # source -> the event that used up its attempts
         for i in ids:
             status = db.fail(conn, i, result["error"])
             log(f"Event #{i} error -> {status}: {result['error'][:200]}")
+            if status == "failed":
+                failed.setdefault(db.get(conn, i)["source"], i)
+        # Nobody answers a failed run, so nothing would reach the person: on Telegram they
+        # see the 👀 reaction, then "typing...", then silence, which reads as a long think.
+        # One outbox row per channel the run came from, delivered by that channel's sender.
+        for source, i in failed.items():
+            out_id = db.add_outbox(conn, source, FAILED_NOTE, batch_id)
+            log(f"Run {batch_id} failed: event #{i} gave up -> outbox {out_id} ({source})")
 
 
 def _on_sigterm(signum, frame):
