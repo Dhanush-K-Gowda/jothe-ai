@@ -17,6 +17,7 @@ It lives on your machine, talks to you over Telegram, remembers what matters, an
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none-2ea44f)
 ![Runs on](https://img.shields.io/badge/runs%20on-Claude%20Code-D97757)
+![tests](https://github.com/Dhanush-K-Gowda/jothe-ai/actions/workflows/tests.yml/badge.svg)
 
 </div>
 
