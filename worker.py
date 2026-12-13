@@ -41,7 +41,7 @@ IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
 # What the person gets when a run gives up. No error text: the outbox goes straight to
 # their chat, and an upstream error can carry a token, a path or worse. The log has it.
 FAILED_NOTE = (f"I couldn't finish that one after {db.MAX_ATTEMPTS} tries. "
-               "Try again, or ask me to look at the log.")
+               "Send it again if you want another go.")
 
 
 def run(conn, events) -> None:
