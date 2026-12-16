@@ -15,12 +15,15 @@ Unix socket and gets claude's output back.
 Protocol, one connection per claude process:
     worker → runner   line 1: {"args": [...]}  (claude's arguments, no binary)
                       then:   raw bytes for claude's stdin; half-close = stdin EOF
-    runner → worker   one JSON object per line: {"stdout": s} | {"stderr": s} | {"exit": n}
+    runner → worker   one JSON object per line: {"stdout": s} | {"stderr": s} |
+                      {"exit": n} | {"ping": true} (heartbeat, ignored by the client)
 The way back is framed because one socket carries two streams plus the exit code.
 
 The worker can't send env vars or a binary path: the runner decides HOME, the login,
 and which claude runs. Flags that would turn off permission checks are refused.
-If the worker disconnects mid-run, claude is killed.
+If the worker disconnects mid-run, claude is killed. The heartbeat is what makes
+that true even when claude is silent: a failed ping means nobody is listening.
+RemoteClaude.terminate() is that disconnect, on purpose (timeout / /cancel).
 
 Usage:
     python3 runner.py                        # listens on data/runner/runner.sock
@@ -37,6 +40,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import signal
 import socket
 import subprocess
 import sys
@@ -50,6 +54,8 @@ DEFAULT_SOCKET = os.path.join(BASE_DIR, "data", "runner", "runner.sock")
 # Anything that could switch off or replace the rules in agent-home/.claude/settings.json.
 FORBIDDEN_ARGS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
                   "bypassPermissions", "--permission-mode", "--settings", "--setting-sources"}
+
+PING_SECS = 5.0  # runner -> worker heartbeat; a failed ping kills a silent claude
 
 
 def socket_path() -> str:
@@ -91,8 +97,9 @@ class _SocketStdin:
 class RemoteClaude:
     """
     A claude process running in the runner, with the same shape as subprocess.Popen
-    (text mode): .stdin.write/flush/close, iterate .stdout and .stderr, .wait().
-    So jothe_core's streaming code doesn't care where claude runs.
+    (text mode): .stdin.write/flush/close, iterate .stdout and .stderr, .wait(),
+    .poll(), .terminate() / .kill(). So jothe_core's streaming code doesn't care
+    where claude runs.
     """
 
     def __init__(self, args: list[str], path: str | None = None) -> None:
@@ -106,6 +113,7 @@ class RemoteClaude:
         self.stdout, self.stderr = _Lines(), _Lines()
         self.returncode: int | None = None
         self._done = threading.Event()
+        self._terminating = False  # we hung up on purpose: not a lost connection
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
@@ -118,19 +126,46 @@ class RemoteClaude:
                     self.stderr.q.put(frame["stderr"])
                 elif "exit" in frame:
                     self.returncode = frame["exit"]
+                # {"ping": true} heartbeats need no answer; reading them is enough
+                # for the runner to know we are still here (its send would fail).
         except (OSError, ValueError) as e:
-            self.stderr.q.put(f"lost connection to runner: {e}\n")
+            if not self._terminating:
+                self.stderr.q.put(f"lost connection to runner: {e}\n")
         finally:
             if self.returncode is None:
-                self.stderr.q.put("runner closed the connection without an exit code\n")
+                if not self._terminating:
+                    self.stderr.q.put("runner closed the connection without an exit code\n")
                 self.returncode = -1
             self.stdout.q.put(None)
             self.stderr.q.put(None)
             self.sock.close()
             self._done.set()
 
-    def wait(self) -> int:
-        self._done.wait()
+    def poll(self) -> int | None:
+        return self.returncode if self._done.is_set() else None
+
+    def terminate(self) -> None:
+        """
+        Stop the runner-side claude: hang up. The runner's next heartbeat (or
+        output frame) fails to send and it kills claude, even if claude has
+        been silent. Idempotent, like Popen.terminate() on a dead process.
+        """
+        if self._done.is_set():
+            return
+        self._terminating = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+    # There is no gentler signal to send over the socket, so kill is the same
+    # hang-up; it exists so callers can escalate terminate -> kill uniformly.
+    kill = terminate
+
+    def wait(self, timeout: float | None = None) -> int:
+        if not self._done.wait(timeout):
+            raise subprocess.TimeoutExpired("claude (in runner)", timeout)
         return self.returncode
 
 
@@ -147,6 +182,17 @@ def _check(header: dict) -> list[str]:
     return args
 
 
+def _kill_proc(proc: subprocess.Popen) -> None:
+    """Kill claude and anything it spawned (they hold its stdout/stderr pipes)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # proc leads its own session, below
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _handle(conn: socket.socket, claude: str, env: dict, log) -> None:
     send_lock = threading.Lock()
     proc: subprocess.Popen | None = None
@@ -159,7 +205,7 @@ def _handle(conn: socket.socket, claude: str, env: dict, log) -> None:
         except OSError:
             if proc and proc.poll() is None:   # worker went away: don't leave claude running
                 log("Worker disconnected, killing claude")
-                proc.kill()
+                _kill_proc(proc)
 
     reader = conn.makefile("rb")
     try:
@@ -170,8 +216,10 @@ def _handle(conn: socket.socket, claude: str, env: dict, log) -> None:
             send({"exit": 2})
             return
 
+        # Its own session, so _kill_proc can take the whole tree down with it.
         proc = subprocess.Popen([claude, *args], env=env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
         log(f"claude started (pid {proc.pid})")
 
         def forward(stream, key: str) -> None:
@@ -182,6 +230,19 @@ def _handle(conn: socket.socket, claude: str, env: dict, log) -> None:
                 threading.Thread(target=forward, args=(proc.stderr, "stderr"), daemon=True)]
         for t in outs:
             t.start()
+
+        # Heartbeat: without it, a silent claude would never notice the worker
+        # hanging up (timeout / /cancel / crash), because send() only fails when
+        # there is output to forward. A failed ping kills claude via send().
+        finished = threading.Event()
+
+        def heartbeat() -> None:
+            while not finished.wait(PING_SECS):
+                if proc.poll() is not None:
+                    return
+                send({"ping": True})
+
+        threading.Thread(target=heartbeat, daemon=True).start()
 
         # socket -> claude stdin, until the worker half-closes (or disconnects).
         try:
@@ -198,6 +259,12 @@ def _handle(conn: socket.socket, claude: str, env: dict, log) -> None:
         for t in outs:
             t.join()
         code = proc.wait()
+        finished.set()  # no pings after the exit frame
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
         send({"exit": code})
         log(f"claude exited {code} (pid {proc.pid})")
     finally:

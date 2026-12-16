@@ -43,6 +43,10 @@ framework, no pip install: just the Python standard library and SQLite.
 - **Telegram and terminal**: message it from your phone, or from the CLI. Same conversation either way.
 - **Batching and steering**: a burst of messages becomes one request; a message sent mid-task is
   fed into the running agent so it can change course.
+- **Never stuck**: every run has a deadline (30 minutes for chat, an hour for dreaming), and
+  `/cancel` on Telegram stops the current run. `/status` shows what's running, what's queued
+  and the next timer. Both are answered by the harness, not Claude, so they work when Claude
+  is the thing that's stuck.
 - **Timers and schedules**: "remind me at 9", "every weekday at 8 send me a plan". Exposed to
   Claude as MCP tools from a tiny hand-rolled server.
 - **Long-term memory**: markdown notes with an index, loaded into every run, edited by the agent
@@ -187,6 +191,9 @@ Everything works the same, minus the walls between the parts.
 | `docker compose exec worker python3 commit.py` | Commit memory and history now (backup pushes within a minute). |
 | `docker compose exec worker python3 memory.py` | Check memory rules and print what's loaded every run. |
 
+On Telegram: `/status` (what's running, queued, next timer), `/cancel` (stop the
+current run), `/dream` (dream now). These are handled by the harness, not Claude.
+
 Without Docker, run the same scripts with `python3` directly.
 
 ## How it works
@@ -239,6 +246,14 @@ It's one person's assistant, so a burst of messages is one thought.
   them up at its next step.
 - On the first `result`, stdin closes. Later messages wait for the next run.
 - A failed run retries all its events together.
+- **Deadline and /cancel**: a run that outlives its deadline (`JOTHE_RUN_TIMEOUT_SECS`,
+  default 1800; dreaming and other one-off jobs get `JOTHE_TASK_TIMEOUT_SECS`, default
+  3600 — both past the 10-minute approval wait) is terminated, then killed, process
+  tree and all. `/cancel` does the same on request: Telegram writes a flag in the DB
+  (`controls`) and the worker, which polls it about once a second, stops the run.
+  Either way the run is finished for good — no retries burned, no blind fresh-session
+  retry — and you get a plain note saying it was stopped. In Docker the worker hangs
+  up on the runner, whose heartbeat then kills the silent claude on its side.
 
 </details>
 
@@ -582,7 +597,8 @@ everything else (see *Permissions and approvals*). To stop being asked about web
 ## Limits
 
 - No semantic search: an index plus grep works while memory is small, and the size limits keep it small.
-- One worker, one person. Timers and dreams wait for the current run to finish.
+- One worker, one person. Timers and dreams wait for the current run to finish
+  (but a run is deadline-bounded, and `/cancel` stops it).
 - Memory saved during the day can be untidy until that night's dream.
 - Telegram: text, photos, PDFs and text files. No voice notes yet.
 - Approvals only work on Telegram. A run started from the terminal waits 10 minutes, then gets a no.

@@ -13,6 +13,9 @@ through Claude, and writes the reply back.
 - Messages arriving after the run's first result wait for the next run.
 - Timers (set by Claude through mcp_server.py) are checked every tick; due ones
   become events with kind='timer' and run alone.
+- A run has a deadline (JOTHE_RUN_TIMEOUT_SECS) and /cancel on Telegram stops
+  it via a flag in the DB (db.controls) that is polled while it runs. A run
+  stopped either way is finished for good, not retried, and the person is told.
 - Dreams (kind='dream', nightly or /dream) run in their own session: see dream.py.
 - Memory commits (kind='commit', hourly) version data/memory: see commit.py.
 - Every chat/timer run is appended to data/history/YYYY-MM-DD.md (history.py).
@@ -42,57 +45,89 @@ IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
 # their chat, and an upstream error can carry a token, a path or worse. The log has it.
 FAILED_NOTE = (f"I couldn't finish that one after {db.MAX_ATTEMPTS} tries. "
                "Send it again if you want another go.")
+# Stopped on purpose (deadline, or the person said /cancel): say so plainly,
+# and do not retry — a retry would hang again or ignore the /cancel.
+STOPPED_NOTES = {
+    "timeout": "That run took too long, so I stopped it. "
+               "Send it again if you want another go.",
+    "cancelled": "Cancelled that run. Send it again if you still want it done.",
+}
 
 
 def run(conn, events) -> None:
-    if events[0]["kind"] == "dream":   # non-chat events are always claimed alone
-        dream.run(conn, events[0])
-        return
-    if events[0]["kind"] == "commit":
-        commit.run(conn, events[0])
-        return
     batch_id = events[0]["batch_id"]
-    model = events[0]["model"] or DEFAULT_MODEL   # first event's model wins
-    ids = [e["id"] for e in events]
-    log(f"Run {batch_id}: events {ids}" + (" (batched)" if len(ids) > 1 else ""))
 
-    def more_messages() -> list[str]:
-        # Called by run_turn about once a second while Claude is working.
-        new = db.claim_more(conn, batch_id)
-        ids.extend(e["id"] for e in new)
-        return [e["message"] for e in new]
+    def should_cancel() -> bool:
+        # Polled about once a second while claude runs (see jothe_core).
+        return db.cancel_requested(conn, batch_id)
 
-    started = time.monotonic()
     try:
-        result = run_turn([e["message"] for e in events], more_messages, model=model,
-                          batch_id=batch_id)
-    except Exception as e:  # never let one bad run kill the loop
-        result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if events[0]["kind"] == "dream":   # non-chat events are always claimed alone
+            dream.run(conn, events[0], should_cancel=should_cancel)
+            return
+        if events[0]["kind"] == "commit":
+            commit.run(conn, events[0])
+            return
+        model = events[0]["model"] or DEFAULT_MODEL   # first event's model wins
+        ids = [e["id"] for e in events]
+        log(f"Run {batch_id}: events {ids}" + (" (batched)" if len(ids) > 1 else ""))
 
-    memory.check()  # every node listed in index.md, even if Claude forgot
+        def more_messages() -> list[str]:
+            # Called by run_turn about once a second while Claude is working.
+            if should_cancel():
+                return []  # leave new messages queued for the next run
+            new = db.claim_more(conn, batch_id)
+            ids.extend(e["id"] for e in new)
+            return [e["message"] for e in new]
 
-    if result["ok"]:
-        out_ids = db.complete_run(conn, ids, batch_id, result["reply"], result["session_id"])
-        # Recall log (data/history/), with everything that came in during the run.
-        texts = [r["message"] for r in db.events_for_batch(conn, batch_id)]
-        history.log(texts, result["reply"], events[-1]["source"], batch_id, events[0]["kind"])
-        log(f"Run {batch_id} done: events {ids} in {time.monotonic() - started:.1f}s "
-            f"-> outbox {out_ids}")
-    else:
-        # The events shared one run, so they're retried together (next claim merges them again).
-        failed: dict[str, int] = {}   # source -> the event that used up its attempts
-        for i in ids:
-            status = db.fail(conn, i, result["error"])
-            log(f"Event #{i} error -> {status}: {result['error'][:200]}")
-            if status == "failed":
-                failed.setdefault(db.get(conn, i)["source"], i)
-        # Nobody answers a failed run, so nothing would reach the person: on Telegram they
-        # see the 👀 reaction, then "typing...", then silence, which reads as a long think.
-        # One outbox row per channel the run came from, delivered by that channel's sender.
-        for source, i in failed.items():
-            out_id = db.add_outbox(conn, source, FAILED_NOTE, batch_id)
-            log(f"Run {batch_id} failed: event #{i} gave up -> outbox {out_id} ({source})")
+        started = time.monotonic()
+        try:
+            result = run_turn([e["message"] for e in events], more_messages, model=model,
+                              batch_id=batch_id, should_cancel=should_cancel)
+        except Exception as e:  # never let one bad run kill the loop
+            result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
+        memory.check()  # every node listed in index.md, even if Claude forgot
+
+        if result["ok"]:
+            out_ids = db.complete_run(conn, ids, batch_id, result["reply"],
+                                      result["session_id"])
+            # Recall log (data/history/), with everything that came in during the run.
+            texts = [r["message"] for r in db.events_for_batch(conn, batch_id)]
+            history.log(texts, result["reply"], events[-1]["source"], batch_id,
+                        events[0]["kind"])
+            log(f"Run {batch_id} done: events {ids} in {time.monotonic() - started:.1f}s "
+                f"-> outbox {out_ids}")
+        elif result.get("failure_kind") in STOPPED_NOTES:
+            # Timeout or /cancel: finished for good, no retries burned, and the
+            # person is told instead of being left with "typing..." then silence.
+            note = STOPPED_NOTES[result["failure_kind"]]
+            db.finish_failed(conn, ids, result["error"])
+            sources = []
+            for i in ids:
+                source = db.get(conn, i)["source"]
+                if source not in sources:
+                    sources.append(source)
+            for source in sources:
+                out_id = db.add_outbox(conn, source, note, batch_id)
+                log(f"Run {batch_id} {result['failure_kind']}: events {ids} "
+                    f"-> outbox {out_id} ({source})")
+        else:
+            # The events shared one run, so they're retried together (next claim merges them again).
+            failed: dict[str, int] = {}   # source -> the event that used up its attempts
+            for i in ids:
+                status = db.fail(conn, i, result["error"])
+                log(f"Event #{i} error -> {status}: {result['error'][:200]}")
+                if status == "failed":
+                    failed.setdefault(db.get(conn, i)["source"], i)
+            # Nobody answers a failed run, so nothing would reach the person: on Telegram they
+            # see the 👀 reaction, then "typing...", then silence, which reads as a long think.
+            # One outbox row per channel the run came from, delivered by that channel's sender.
+            for source, i in failed.items():
+                out_id = db.add_outbox(conn, source, FAILED_NOTE, batch_id)
+                log(f"Run {batch_id} failed: event #{i} gave up -> outbox {out_id} ({source})")
+    finally:
+        db.clear_cancel(conn, batch_id)  # spent, however the run ended
 
 def _on_sigterm(signum, frame):
     # launchd/systemd/`kill` stop services with SIGTERM; treat it like Ctrl-C.

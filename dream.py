@@ -43,7 +43,7 @@ def ensure_schedule(conn) -> None:
         log(f"Created nightly dream schedule #{tid} ({DREAM_CRON})")
 
 
-def run(conn, event) -> None:
+def run(conn, event, should_cancel=None) -> None:
     """Worker calls this for an event with kind='dream'."""
     since = last_dream()
     started = datetime.now(timezone.utc).strftime(db.TIME_FMT)
@@ -53,25 +53,39 @@ def run(conn, event) -> None:
     prompt = (f"Time to dream. Use the dreaming skill to review everything handled since "
               f"{since} UTC and update your memory to match.")
     try:
-        result = run_task(prompt, model=event["model"] or DREAM_MODEL, batch_id=batch_id)
+        result = run_task(prompt, model=event["model"] or DREAM_MODEL, batch_id=batch_id,
+                          should_cancel=should_cancel)
     except Exception as e:
         result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
     memory.check()  # the index rule holds even if the dream forgot a line
 
     if result["ok"]:
-        result = _cleanup_if_oversized(result, batch_id, event["model"] or DREAM_MODEL)
+        result = _cleanup_if_oversized(result, batch_id, event["model"] or DREAM_MODEL,
+                                       should_cancel=should_cancel)
         # Only after a dream that finished: a failed dream retries the same window.
         # The START time, so anything handled during the dream is reviewed next time.
         with open(LAST_DREAM, "w") as f:
             f.write(started)
         db.complete_run(conn, [event["id"]], batch_id, result["reply"], result["session_id"])
         log(f"Dream {batch_id} done: {result['reply'][:200]!r}")
+    elif result.get("failure_kind") in ("timeout", "cancelled"):
+        # Stopped on purpose: no immediate retries (each is an opus run), and
+        # last-dream is untouched, so the next dream reviews the same window.
+        db.finish_failed(conn, [event["id"]], result["error"])
+        if event["source"] != "none":  # a person asked for this dream: tell them
+            note = ("Dreaming took too long, so I stopped it. "
+                    "The next dream will review the same window."
+                    if result["failure_kind"] == "timeout"
+                    else "Cancelled that dream. The next dream will review the same window.")
+            db.add_outbox(conn, event["source"], note, batch_id)
+        log(f"Dream {batch_id} {result['failure_kind']}: {result['error'][:200]}")
     else:
         status = db.fail(conn, event["id"], result["error"])
         log(f"Dream {batch_id} failed -> {status}: {result['error'][:200]}")
 
 
-def _cleanup_if_oversized(result: dict, batch_id: str, model: str) -> dict:
+def _cleanup_if_oversized(result: dict, batch_id: str, model: str,
+                          should_cancel=None) -> dict:
     """
     The harness checks the dream's work: if the always-loaded files grew past their
     limits, resume the SAME dream session (it knows what it just did) and ask for a trim.
@@ -86,7 +100,8 @@ def _cleanup_if_oversized(result: dict, batch_id: str, model: str) -> dict:
         "needed orders out of instructions.md into a node (with a line in index.md), merge "
         "nodes on related topics into one, and shorten index lines. Don't lose information, "
         "move it. Finish with a short summary of what you changed.",
-        model=model, batch_id=batch_id, resume_id=result["session_id"])
+        model=model, batch_id=batch_id, resume_id=result["session_id"],
+        should_cancel=should_cancel)
     memory.check()
     if cleanup["ok"]:
         result["reply"] += "\n\nCleanup: " + cleanup["reply"]

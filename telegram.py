@@ -9,6 +9,9 @@ Jothe Telegram bridge: the telegram source AND the telegram sender, in one proce
 - Receiver: long-polls getUpdates and enqueues messages from YOUR chat only. Photos and
   documents are downloaded to data/uploads/<date>/ and the message carries their path.
   Taps on [Approve]/[Deny] (callback_query) decide the matching approvals row.
+- /status and /cancel are answered here, by the harness, never by Claude: they
+  must work exactly when Claude is stuck. /cancel writes a flag in the DB
+  (db.controls) that the worker polls while a run is going.
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
   message in that run) and marks them sent; approval rows get the two buttons. Reacts 👀 to a message once the worker
   picks it up, and shows "typing..." while Jothe works.
@@ -149,6 +152,46 @@ def save_offset(offset: int) -> None:
         f.write(str(offset))
 
 
+def format_status(conn) -> str:
+    """The /status reply: current run, queue and next timer, from the DB only."""
+    snap = db.status_snapshot(conn)
+    lines = ["Jothe status"]
+    if snap["running"]:
+        for run in snap["running"]:
+            started = (db.to_local(run["started_at"]).strftime("%H:%M")
+                       if run["started_at"] else "?")
+            lines.append(f"Running: {run['kind']} run {run['batch_id']} · "
+                         f"{run['events']} message(s) · started {started} · "
+                         f"send /cancel to stop it")
+    else:
+        lines.append("Running: nothing")
+    lines.append(f"Queued: {snap['queued']} message(s)")
+    timer = snap["next_timer"]
+    if timer:
+        when = db.to_local(timer["next_fire_at"]).strftime("%a %d %b %H:%M")
+        prompt = " ".join(timer["prompt"].split())[:80]
+        lines.append(f"Next timer: #{timer['id']} · {when} · {prompt}")
+    else:
+        lines.append("Next timer: none")
+    if snap["outbox_waiting"]:
+        lines.append(f"Replies waiting to send: {snap['outbox_waiting']}")
+    if snap["approvals_waiting"]:
+        lines.append(f"Approvals waiting for your tap: {snap['approvals_waiting']}")
+    return "\n".join(lines)
+
+
+def handle_cancel(conn, chat_id: str) -> None:
+    """ /cancel: flag every run in flight; the worker polls and stops it."""
+    batches = db.current_batches(conn)
+    if not batches:
+        api("sendMessage", chat_id=chat_id, text="Nothing is running right now.")
+        return
+    fresh = [db.request_cancel(conn, b["batch_id"]) for b in batches]
+    text = ("Cancelling the current run…" if any(fresh)
+            else "Already cancelling the current run…")
+    api("sendMessage", chat_id=chat_id, text=text)
+
+
 def handle_message(conn, msg: dict) -> None:
     chat_id = str(msg["chat"]["id"])
     who = msg.get("from", {}).get("username") or msg.get("from", {}).get("first_name", "?")
@@ -180,10 +223,22 @@ def handle_message(conn, msg: dict) -> None:
     if not text:
         api("sendMessage", chat_id=chat_id, text="I can read text, photos and files for now.")
         return
-    if text.strip() == "/start":
-        api("sendMessage", chat_id=chat_id, text="Jothe is here. Send me anything.")
+    # Harness commands: answered here, never queued for Claude. "/cancel@bot"
+    # is how Telegram writes a command tapped in a group; accept both forms.
+    command = text.strip().split(maxsplit=1)[0].split("@")[0].lower() \
+        if text.strip().startswith("/") else ""
+    if command == "/start":
+        api("sendMessage", chat_id=chat_id,
+            text="Jothe is here. Send me anything. "
+                 "(/status shows what's running, /cancel stops it.)")
         return
-    if text.strip() == "/dream":
+    if command == "/status":
+        api("sendMessage", chat_id=chat_id, text=format_status(conn))
+        return
+    if command == "/cancel":
+        handle_cancel(conn, chat_id)
+        return
+    if command == "/dream":
         event_id = dream.enqueue_dream(conn, source=SOURCE)  # summary comes back here
         api("sendMessage", chat_id=chat_id, text=f"Dreaming queued (event #{event_id}).")
         return

@@ -50,6 +50,9 @@ services:
       <<: *env
       JOTHE_MCP_BIND: 0.0.0.0:8765
       JOTHE_MCP_URL: http://worker:8765/mcp
+      # run deadlines in seconds (empty = defaults: 1800 chat, 3600 tasks)
+      JOTHE_RUN_TIMEOUT_SECS: ${JOTHE_RUN_TIMEOUT_SECS:-}
+      JOTHE_TASK_TIMEOUT_SECS: ${JOTHE_TASK_TIMEOUT_SECS:-}
     volumes:
       - sock:/run/jothe
       - state:/state
