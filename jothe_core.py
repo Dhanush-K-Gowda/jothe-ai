@@ -18,6 +18,7 @@ import platform
 import queue
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,35 @@ DEFAULT_MODEL = "sonnet"
 RESUME_WINDOW_SECS = 60 * 60   # resume if last message was within this window
 CONTEXT_PAIRS = 10             # prompt/reply pairs carried into a new session
 MAX_REPLY_CHARS = 1500         # trim long replies in carried context
+
+# A run must not be able to block the one worker forever. Both limits are well
+# past the 10-minute approval wait, so waiting for a tap is never a "hang".
+# Override in .envrc: JOTHE_RUN_TIMEOUT_SECS / JOTHE_TASK_TIMEOUT_SECS.
+DEFAULT_RUN_TIMEOUT_SECS = 30 * 60    # chat and timer turns
+DEFAULT_TASK_TIMEOUT_SECS = 60 * 60   # one-off jobs: dreaming, commit messages
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """A positive number of seconds from the environment, or the default."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        log(f"Ignoring {name}={raw!r}: want a positive number of seconds")
+        return default
+    return value
+
+
+def run_timeout_secs() -> float:
+    return _env_seconds("JOTHE_RUN_TIMEOUT_SECS", DEFAULT_RUN_TIMEOUT_SECS)
+
+
+def task_timeout_secs() -> float:
+    return _env_seconds("JOTHE_TASK_TIMEOUT_SECS", DEFAULT_TASK_TIMEOUT_SECS)
 
 
 def agent_env(home: str) -> dict:
@@ -257,8 +287,10 @@ def _run_once(claude: str, prompt: str, model: str, extra: list[str], env: dict,
 
     # List form (no shell=True) so the prompt is never interpreted by a shell.
     # stdin=DEVNULL: otherwise claude waits ~3s for piped stdin that never comes.
+    # timeout: subprocess.run kills claude and raises TimeoutExpired (ask handles it).
     proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, text=True)
+                          stdout=subprocess.PIPE, text=True,
+                          timeout=run_timeout_secs())
     try:
         return proc.returncode, json.loads(proc.stdout), proc.stdout
     except json.JSONDecodeError:
@@ -292,12 +324,18 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
     cwd = os.getcwd()
 
     resume_id = pick_session(model, cwd, force_new)
-    code, result, raw = _run_once(claude, prompt, model, extra, env, resume_id)
+    try:
+        code, result, raw = _run_once(claude, prompt, model, extra, env, resume_id)
 
-    if resume_id and (code != 0 or not result or result.get("is_error")):
-        # e.g. session file was deleted; fall back to a fresh, context-seeded session.
-        log("Resume failed, starting a new session instead")
-        code, result, raw = _run_once(claude, prompt, model, extra, env, None)
+        if resume_id and (code != 0 or not result or result.get("is_error")):
+            # e.g. session file was deleted; fall back to a fresh, context-seeded session.
+            log("Resume failed, starting a new session instead")
+            code, result, raw = _run_once(claude, prompt, model, extra, env, None)
+    except subprocess.TimeoutExpired:
+        # Stopped on purpose: do not retry as a fresh session and hang again.
+        return {"ok": False, "reply": "", "session_id": None, "structured": None,
+                "failure_kind": "timeout",
+                "error": f"claude run timed out after {run_timeout_secs():g}s and was stopped"}
 
     if not result:
         # Not JSON (auth error etc.) - pass on whatever claude printed.
@@ -385,8 +423,10 @@ def spawn(cmd: list[str], env: dict):
     """
     if use_runner():
         return RemoteClaude(cmd[1:])
+    # Its own session, so _stop_proc can signal claude and anything it spawned.
     return subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, bufsize=1)
+                            stderr=subprocess.PIPE, text=True, bufsize=1,
+                            start_new_session=True)
 
 
 def _pump(stream, q: queue.Queue) -> None:
@@ -396,9 +436,49 @@ def _pump(stream, q: queue.Queue) -> None:
     q.put(None)
 
 
+STOP_GRACE_SECS = 5.0  # terminate, wait this long, then kill; never wait forever
+
+
+def _stop_proc(proc) -> int | None:
+    """
+    Stop a claude process (local Popen or RemoteClaude) and reap it, bounded.
+    Returns its exit code, or None if it still would not die: the worker must
+    move on either way, or one stuck run blocks chat, timers and dreams.
+    """
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
+    for name, sig in (("terminate", signal.SIGTERM), ("kill", signal.SIGKILL)):
+        stop = getattr(proc, name, None)
+        if stop is None:
+            continue
+        try:
+            if isinstance(proc, subprocess.Popen):
+                os.killpg(proc.pid, sig)  # claude plus anything it spawned
+            else:
+                stop()  # RemoteClaude: hang up, the runner kills its side
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                stop()
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            return proc.wait(timeout=STOP_GRACE_SECS)
+        except subprocess.TimeoutExpired:
+            continue  # escalate terminate -> kill
+        except TypeError:  # a wait() that takes no timeout: it has already returned
+            return proc.wait()
+    log("claude would not stop even after kill; leaving it and moving on")
+    return None
+
+
 def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str | None,
                  more_messages, steered: list[str], extra: list[str],
-                 seed_context: bool = True) -> dict:
+                 seed_context: bool = True, timeout_secs: float | None = None,
+                 should_cancel=None, steered_ids: list | None = None) -> dict:
     """
     One claude process for one turn.
 
@@ -409,6 +489,12 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
     for new messages and write them in. Claude Code picks them up at its next step.
     On the first `result` we close stdin (steering ends); anything already written
     may still produce extra results, so we read until EOF and join all results.
+
+    A deadline (timeout_secs) and should_cancel() bound the whole run: on either,
+    claude is terminated (then killed) and the result carries
+    failure_kind="timeout" / "cancelled", so callers can tell a stopped run from
+    an ordinary error and not retry it blindly. A reply already produced before
+    the stop is still returned: retrying would repeat its tool calls.
     """
     cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
            "--verbose", "--model", model]
@@ -425,56 +511,120 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
     cmd += ["--append-system-prompt", "\n\n".join(system)]
     cmd += extra
 
+    if timeout_secs is None:
+        timeout_secs = run_timeout_secs()
+    deadline = time.monotonic() + timeout_secs if timeout_secs else None
+
     proc = spawn(cmd, env)
     out_q: queue.Queue = queue.Queue()
     threading.Thread(target=_pump, args=(proc.stdout, out_q), daemon=True).start()
     err_lines: list[str] = []
     threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True).start()
 
-    proc.stdin.write(_user_msg(prompt))
-    proc.stdin.flush()
-    stdin_open = True
-    last_poll = time.monotonic()
-
     results: list[str] = []
     session_id = None
     error = None
+    stop_reason = None  # "timeout" | "cancelled"
+    stdin_open = True
 
-    while True:
-        # Steering: while the turn runs, feed in anything new.
-        if stdin_open and time.monotonic() - last_poll >= POLL_SECS:
-            last_poll = time.monotonic()
-            for text in more_messages():
-                log(f"Steering: {text[:80]!r}")
-                proc.stdin.write(_user_msg(text))
-                proc.stdin.flush()
-                steered.append(text)
-
+    def write_stdin(text: str) -> bool:
+        """False when claude has already gone: stop steering, read its error."""
+        nonlocal stdin_open
+        if not stdin_open:
+            return False
         try:
-            line = out_q.get(timeout=POLL_SECS)
-        except queue.Empty:
-            continue
-        if line is None:  # EOF: claude exited
-            break
+            proc.stdin.write(text)
+            proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            stdin_open = False
+            return False
+
+    try:
+        write_stdin(_user_msg(prompt))
+        last_poll = time.monotonic()
+        while True:
+            if should_cancel is not None and should_cancel():
+                stop_reason = "cancelled"
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                stop_reason = "timeout"
+                break
+
+            # Steering: while the turn runs, feed in anything new.
+            if stdin_open and time.monotonic() - last_poll >= POLL_SECS:
+                last_poll = time.monotonic()
+                for item in more_messages():
+                    # Items are (event_id, text) from the worker, or plain text.
+                    # The id is only recorded once the write lands: a claimed
+                    # message whose write fails was never seen by claude, and
+                    # the caller must put it back in the queue, not mark it done.
+                    event_id, text = item if isinstance(item, tuple) else (None, item)
+                    log(f"Steering: {text[:80]!r}")
+                    if write_stdin(_user_msg(text)):
+                        steered.append(text)
+                        if steered_ids is not None and event_id is not None:
+                            steered_ids.append(event_id)
+
+            wait = POLL_SECS
+            if deadline is not None:
+                wait = max(0.05, min(wait, deadline - time.monotonic()))
+            try:
+                line = out_q.get(timeout=wait)
+            except queue.Empty:
+                continue
+            if line is None:  # EOF: claude exited
+                break
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            session_id = ev.get("session_id") or session_id
+            if ev.get("type") == "result":
+                if ev.get("is_error"):
+                    error = ev.get("result") or ev.get("subtype") or "claude reported an error"
+                elif ev.get("result"):
+                    results.append(ev["result"])
+                if stdin_open:
+                    try:
+                        proc.stdin.close()  # turn finished: stop steering
+                    except Exception:
+                        pass
+                    stdin_open = False
+    except BaseException:
+        _stop_proc(proc)  # never leave claude running behind a dead worker
+        raise
+
+    if stop_reason:
+        log(f"Stopping claude run: {stop_reason}")
+        code = _stop_proc(proc)
+    else:
+        if stdin_open:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
         try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            # stdout hit EOF, so claude should already be gone; bound it anyway.
+            code = proc.wait(timeout=STOP_GRACE_SECS)
+        except subprocess.TimeoutExpired:
+            log("claude closed its output but would not exit; stopping it")
+            code = _stop_proc(proc)
+            stop_reason = stop_reason or "timeout"
 
-        session_id = ev.get("session_id") or session_id
-        if ev.get("type") == "result":
-            if ev.get("is_error"):
-                error = ev.get("result") or ev.get("subtype") or "claude reported an error"
-            elif ev.get("result"):
-                results.append(ev["result"])
-            if stdin_open:
-                proc.stdin.close()  # turn finished: stop steering
-                stdin_open = False
-
-    if stdin_open:
-        proc.stdin.close()
-    code = proc.wait()
-
+    if results and not error:
+        # A reply was already produced (even if we then had to stop the process
+        # hanging on after it): deliver it rather than retrying its tool calls.
+        return {"ok": True, "reply": "\n\n".join(results), "session_id": session_id,
+                "error": None}
+    if stop_reason == "timeout":
+        return {"ok": False, "reply": "", "session_id": session_id,
+                "failure_kind": "timeout",
+                "error": f"claude run timed out after {timeout_secs:g}s and was stopped"}
+    if stop_reason == "cancelled":
+        return {"ok": False, "reply": "", "session_id": session_id,
+                "failure_kind": "cancelled", "error": "claude run cancelled by the user"}
     if error or not results:
         error = error or "".join(err_lines).strip() or f"claude exited with code {code}"
         return {"ok": False, "reply": "", "session_id": session_id, "error": error}
@@ -482,15 +632,23 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
 
 
 def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT_MODEL,
-             home: str = AGENT_HOME, batch_id: str | None = None) -> dict:
+             home: str = AGENT_HOME, batch_id: str | None = None,
+             timeout_secs: float | None = None, should_cancel=None) -> dict:
     """
     Run one turn for a batch of messages, accepting steering messages mid-run.
 
     messages:       messages already pending when the run starts (batch)
-    more_messages:  callable returning NEW messages that arrived meanwhile (steering)
+    more_messages:  callable returning NEW messages that arrived meanwhile (steering),
+                    as (event_id, text) pairs (plain text also works)
     batch_id:       the run id, handed to the Jothe MCP server (timers, send_message)
+    timeout_secs:   deadline for the whole run (default JOTHE_RUN_TIMEOUT_SECS)
+    should_cancel:  callable polled while running; True stops the run (/cancel)
 
-    Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run]}.
+    Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run],
+    "steered_ids": [event ids whose steering write actually landed]}, plus
+    "failure_kind": "timeout" | "cancelled" when the run was stopped. A claimed
+    steering id missing from steered_ids was never seen by claude (its write
+    failed); the caller must requeue it rather than mark it done.
     """
     claude = claude_bin()
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -501,17 +659,30 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
 
     prompt = build_prompt(messages)
     steered: list[str] = []
+    steered_ids: list = []
     resume_id = pick_session(model, cwd, force_new=False)
     extra = mcp_args(batch_id)
-    res = _stream_once(claude, prompt, model, env, resume_id, more_messages, steered, extra)
+    if timeout_secs is None:
+        timeout_secs = run_timeout_secs()
+    res = _stream_once(claude, prompt, model, env, resume_id, more_messages, steered, extra,
+                       timeout_secs=timeout_secs, should_cancel=should_cancel,
+                       steered_ids=steered_ids)
 
-    if not res["ok"] and resume_id and not steered:
+    if (not res["ok"] and resume_id and not steered
+            and res.get("failure_kind") not in ("timeout", "cancelled")):
         # e.g. session file was deleted; retry once as a fresh, context-seeded session.
-        # (Not if we already steered: those messages were consumed by the failed run.)
+        # (Not if we already steered: those messages were consumed by the failed run.
+        # And never after a timeout/cancel: the run was stopped on purpose, and a
+        # blind retry would just hang or ignore the person again.)
         log(f"Resume failed ({res['error'][:120]}), starting a new session instead")
-        res = _stream_once(claude, prompt, model, env, None, more_messages, steered, extra)
+        # Same steered_ids list across both attempts: a write that failed in the
+        # first attempt and a success in the retry are tracked by id, exactly.
+        res = _stream_once(claude, prompt, model, env, None, more_messages, steered, extra,
+                           timeout_secs=timeout_secs, should_cancel=should_cancel,
+                           steered_ids=steered_ids)
 
     res["steered"] = steered
+    res["steered_ids"] = steered_ids
     if res["ok"] and res["session_id"]:
         save_state(res["session_id"], model, cwd)
         # One history entry per run: everything the user said, and the reply.
@@ -520,16 +691,22 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
 
 
 def run_task(prompt: str, model: str = DEFAULT_MODEL, batch_id: str | None = None,
-             home: str = AGENT_HOME, resume_id: str | None = None) -> dict:
+             home: str = AGENT_HOME, resume_id: str | None = None,
+             timeout_secs: float | None = None, should_cancel=None) -> dict:
     """
     A one-off job OUTSIDE the global conversation (e.g. dreaming): fresh session,
     no chat context, no steering, and session.json / history.jsonl are not touched.
     Memory + Jothe's tools are still available. Returns like run_turn.
     resume_id: continue that task's own session (e.g. a dream's size cleanup).
+    Tasks get the longer JOTHE_TASK_TIMEOUT_SECS deadline: a dream legitimately
+    runs longer than a chat turn, but it still may not run forever.
     """
     claude = claude_bin()
     home = os.path.abspath(home)
     os.makedirs(home, exist_ok=True)
     env = agent_env(home)
+    if timeout_secs is None:
+        timeout_secs = task_timeout_secs()
     return _stream_once(claude, prompt, model, env, resume_id, lambda: [], [],
-                        mcp_args(batch_id), seed_context=False)
+                        mcp_args(batch_id), seed_context=False,
+                        timeout_secs=timeout_secs, should_cancel=should_cancel)

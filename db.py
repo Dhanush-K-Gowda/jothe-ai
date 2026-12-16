@@ -17,6 +17,10 @@ linked to its events by batch_id (plus any send_message updates sent mid-run).
 timers lifecycle:
     active -> done (once, after firing) | cancelled
     active -> active (cron, next_fire_at moves forward)
+
+controls: one row per harness command aimed at a running batch (today: /cancel
+from Telegram). Telegram and the worker are separate processes, so the flag
+lives here and the worker polls it while a run is going.
 """
 
 from __future__ import annotations
@@ -102,6 +106,17 @@ CREATE TABLE IF NOT EXISTS approvals (
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
     decided_at  TEXT
 );
+
+-- Harness commands for a running batch (/cancel). The worker polls for an
+-- unconsumed row for its batch_id about once a second and stops the run.
+CREATE TABLE IF NOT EXISTS controls (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    action      TEXT    NOT NULL CHECK (action IN ('cancel')),
+    batch_id    TEXT    NOT NULL,                 -- the run it is aimed at
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
+    consumed_at TEXT                              -- set when the run has ended
+);
+CREATE INDEX IF NOT EXISTS idx_controls_batch ON controls (batch_id, consumed_at);
 """
 
 
@@ -227,6 +242,24 @@ def claim_more(conn: sqlite3.Connection, batch_id: str) -> list[sqlite3.Row]:
     return _claim(conn, "kind = 'chat'", (), batch_id)
 
 
+def release_events(conn: sqlite3.Connection, ids: list[int]) -> None:
+    """
+    Put claimed events back in the queue untouched.
+
+    For steering messages claimed mid-run whose write into claude failed:
+    claude never saw them, so they must not be marked done or failed, and the
+    attempt the claim counted was never actually made. Clearing batch_id also
+    keeps them out of the run's history (events_for_batch).
+    """
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    conn.execute(
+        f"UPDATE events SET status = 'pending', attempts = MAX(attempts - 1, 0), "
+        f"batch_id = NULL, started_at = NULL, error = NULL, finished_at = NULL "
+        f"WHERE id IN ({marks}) AND status = 'processing'", ids)
+
+
 def complete_run(conn: sqlite3.Connection, ids: list[int], batch_id: str, reply: str,
                  session_id: str | None) -> list[int]:
     """
@@ -342,6 +375,20 @@ def fail(conn: sqlite3.Connection, event_id: int, error: str) -> str:
     return status
 
 
+def finish_failed(conn: sqlite3.Connection, ids: list[int], error: str) -> None:
+    """
+    Mark a run's events 'failed' for good, whatever attempts remain. For runs
+    stopped on purpose (timeout, /cancel): retrying them would hang again or
+    ignore the person, and would burn the remaining attempts doing it.
+    """
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    conn.execute(
+        f"UPDATE events SET status = 'failed', error = ?, finished_at = datetime('now') "
+        f"WHERE id IN ({marks})", (error, *ids))
+
+
 def reset_stuck(conn: sqlite3.Connection) -> int:
     """
     With a single worker, anything still 'processing' at startup was interrupted
@@ -351,7 +398,79 @@ def reset_stuck(conn: sqlite3.Connection) -> int:
     # Nobody waits for approvals from before the restart: tapping them later does nothing.
     conn.execute("UPDATE approvals SET status = 'expired', decided_at = datetime('now') "
                  "WHERE status = 'pending'")
+    # A /cancel aimed at a run from before the restart must not kill its retry.
+    conn.execute("UPDATE controls SET consumed_at = datetime('now') "
+                 "WHERE consumed_at IS NULL")
     return cur.rowcount
+
+
+# ---------- controls (/cancel) and status ----------
+
+def request_cancel(conn: sqlite3.Connection, batch_id: str) -> bool:
+    """
+    Ask the worker to stop the run with this batch_id. Returns False when a
+    cancel for it is already waiting, so /cancel twice says so instead of
+    queueing two.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        waiting = conn.execute(
+            "SELECT 1 FROM controls WHERE action = 'cancel' AND batch_id = ? "
+            "AND consumed_at IS NULL", (batch_id,)).fetchone()
+        if not waiting:
+            conn.execute("INSERT INTO controls (action, batch_id) VALUES ('cancel', ?)",
+                         (batch_id,))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return waiting is None
+
+
+def cancel_requested(conn: sqlite3.Connection, batch_id: str | None) -> bool:
+    """Polled by the worker while a run is going: has /cancel been asked for it?"""
+    if not batch_id:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM controls WHERE action = 'cancel' AND batch_id = ? "
+        "AND consumed_at IS NULL", (batch_id,)).fetchone() is not None
+
+
+def clear_cancel(conn: sqlite3.Connection, batch_id: str | None) -> None:
+    """The run has ended (however it ended): its /cancel, if any, is spent."""
+    if batch_id:
+        conn.execute("UPDATE controls SET consumed_at = datetime('now') "
+                     "WHERE action = 'cancel' AND batch_id = ? AND consumed_at IS NULL",
+                     (batch_id,))
+
+
+def current_batches(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Runs in flight right now: one row per batch, oldest first."""
+    return conn.execute(
+        "SELECT batch_id, kind, source, COUNT(*) AS events, MIN(started_at) AS started_at "
+        "FROM events WHERE status = 'processing' AND batch_id IS NOT NULL "
+        "GROUP BY batch_id ORDER BY MIN(id)").fetchall()
+
+
+def status_snapshot(conn: sqlite3.Connection) -> dict:
+    """Everything /status reports, read in one go. No message text: counts only."""
+    def count(sql: str) -> int:
+        return conn.execute(sql).fetchone()[0]
+
+    return {
+        "running": current_batches(conn),
+        "queued": count("SELECT COUNT(*) FROM events WHERE status = 'pending'"),
+        "outbox_waiting": count("SELECT COUNT(*) FROM outbox WHERE status = 'pending'"),
+        "approvals_waiting": count(
+            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"),
+        # The person's next timer, not Jothe's own: system timers ('/dream',
+        # '/commit', see is_system) are excluded, or the hourly /commit would
+        # almost always be what /status reports instead of their reminder.
+        "next_timer": conn.execute(
+            "SELECT * FROM timers WHERE status = 'active' "
+            "AND substr(prompt, 1, 1) <> '/' "
+            "ORDER BY next_fire_at, id LIMIT 1").fetchone(),
+    }
 
 
 # ---------- timers ----------
