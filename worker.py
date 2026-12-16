@@ -72,20 +72,38 @@ def run(conn, events) -> None:
         ids = [e["id"] for e in events]
         log(f"Run {batch_id}: events {ids}" + (" (batched)" if len(ids) > 1 else ""))
 
-        def more_messages() -> list[str]:
+        claimed_steering: list[int] = []
+
+        def more_messages() -> list[tuple[int, str]]:
             # Called by run_turn about once a second while Claude is working.
             if should_cancel():
                 return []  # leave new messages queued for the next run
             new = db.claim_more(conn, batch_id)
-            ids.extend(e["id"] for e in new)
-            return [e["message"] for e in new]
+            # Claimed is not the same as seen: only join the run's ids once
+            # run_turn confirms the steering write landed (steered_ids).
+            claimed_steering.extend(e["id"] for e in new)
+            return [(e["id"], e["message"]) for e in new]
 
         started = time.monotonic()
         try:
             result = run_turn([e["message"] for e in events], more_messages, model=model,
                               batch_id=batch_id, should_cancel=should_cancel)
         except Exception as e:  # never let one bad run kill the loop
+            # steered_ids is unknown here, so every claimed steering event is
+            # released below: nothing is lost, though one that did land may be
+            # processed again when the batch retries.
             result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+        steered_ids = set(result.get("steered_ids") or [])
+        unwritten = [i for i in claimed_steering if i not in steered_ids]
+        if unwritten:
+            # Their write into claude failed (e.g. it had already replied and
+            # exited): claude never saw them, so back to the queue untouched
+            # instead of done/failed with the rest of the run.
+            db.release_events(conn, unwritten)
+            log(f"Run {batch_id}: steering write failed, released events {unwritten} "
+                f"back to pending")
+        ids.extend(i for i in claimed_steering if i in steered_ids)
 
         memory.check()  # every node listed in index.md, even if Claude forgot
 

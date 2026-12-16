@@ -478,7 +478,7 @@ def _stop_proc(proc) -> int | None:
 def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str | None,
                  more_messages, steered: list[str], extra: list[str],
                  seed_context: bool = True, timeout_secs: float | None = None,
-                 should_cancel=None) -> dict:
+                 should_cancel=None, steered_ids: list | None = None) -> dict:
     """
     One claude process for one turn.
 
@@ -554,10 +554,17 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
             # Steering: while the turn runs, feed in anything new.
             if stdin_open and time.monotonic() - last_poll >= POLL_SECS:
                 last_poll = time.monotonic()
-                for text in more_messages():
+                for item in more_messages():
+                    # Items are (event_id, text) from the worker, or plain text.
+                    # The id is only recorded once the write lands: a claimed
+                    # message whose write fails was never seen by claude, and
+                    # the caller must put it back in the queue, not mark it done.
+                    event_id, text = item if isinstance(item, tuple) else (None, item)
                     log(f"Steering: {text[:80]!r}")
                     if write_stdin(_user_msg(text)):
                         steered.append(text)
+                        if steered_ids is not None and event_id is not None:
+                            steered_ids.append(event_id)
 
             wait = POLL_SECS
             if deadline is not None:
@@ -631,13 +638,17 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
     Run one turn for a batch of messages, accepting steering messages mid-run.
 
     messages:       messages already pending when the run starts (batch)
-    more_messages:  callable returning NEW messages that arrived meanwhile (steering)
+    more_messages:  callable returning NEW messages that arrived meanwhile (steering),
+                    as (event_id, text) pairs (plain text also works)
     batch_id:       the run id, handed to the Jothe MCP server (timers, send_message)
     timeout_secs:   deadline for the whole run (default JOTHE_RUN_TIMEOUT_SECS)
     should_cancel:  callable polled while running; True stops the run (/cancel)
 
-    Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run]},
-    plus "failure_kind": "timeout" | "cancelled" when the run was stopped.
+    Returns {"ok", "reply", "session_id", "error", "steered": [texts injected mid-run],
+    "steered_ids": [event ids whose steering write actually landed]}, plus
+    "failure_kind": "timeout" | "cancelled" when the run was stopped. A claimed
+    steering id missing from steered_ids was never seen by claude (its write
+    failed); the caller must requeue it rather than mark it done.
     """
     claude = claude_bin()
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -648,12 +659,14 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
 
     prompt = build_prompt(messages)
     steered: list[str] = []
+    steered_ids: list = []
     resume_id = pick_session(model, cwd, force_new=False)
     extra = mcp_args(batch_id)
     if timeout_secs is None:
         timeout_secs = run_timeout_secs()
     res = _stream_once(claude, prompt, model, env, resume_id, more_messages, steered, extra,
-                       timeout_secs=timeout_secs, should_cancel=should_cancel)
+                       timeout_secs=timeout_secs, should_cancel=should_cancel,
+                       steered_ids=steered_ids)
 
     if (not res["ok"] and resume_id and not steered
             and res.get("failure_kind") not in ("timeout", "cancelled")):
@@ -662,10 +675,14 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
         # And never after a timeout/cancel: the run was stopped on purpose, and a
         # blind retry would just hang or ignore the person again.)
         log(f"Resume failed ({res['error'][:120]}), starting a new session instead")
+        # Same steered_ids list across both attempts: a write that failed in the
+        # first attempt and a success in the retry are tracked by id, exactly.
         res = _stream_once(claude, prompt, model, env, None, more_messages, steered, extra,
-                           timeout_secs=timeout_secs, should_cancel=should_cancel)
+                           timeout_secs=timeout_secs, should_cancel=should_cancel,
+                           steered_ids=steered_ids)
 
     res["steered"] = steered
+    res["steered_ids"] = steered_ids
     if res["ok"] and res["session_id"]:
         save_state(res["session_id"], model, cwd)
         # One history entry per run: everything the user said, and the reply.

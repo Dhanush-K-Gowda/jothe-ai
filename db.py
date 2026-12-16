@@ -242,6 +242,24 @@ def claim_more(conn: sqlite3.Connection, batch_id: str) -> list[sqlite3.Row]:
     return _claim(conn, "kind = 'chat'", (), batch_id)
 
 
+def release_events(conn: sqlite3.Connection, ids: list[int]) -> None:
+    """
+    Put claimed events back in the queue untouched.
+
+    For steering messages claimed mid-run whose write into claude failed:
+    claude never saw them, so they must not be marked done or failed, and the
+    attempt the claim counted was never actually made. Clearing batch_id also
+    keeps them out of the run's history (events_for_batch).
+    """
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    conn.execute(
+        f"UPDATE events SET status = 'pending', attempts = MAX(attempts - 1, 0), "
+        f"batch_id = NULL, started_at = NULL, error = NULL, finished_at = NULL "
+        f"WHERE id IN ({marks}) AND status = 'processing'", ids)
+
+
 def complete_run(conn: sqlite3.Connection, ids: list[int], batch_id: str, reply: str,
                  session_id: str | None) -> list[int]:
     """

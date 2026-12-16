@@ -275,6 +275,76 @@ class WorkerStoppedRunTests(unittest.TestCase):
         self._stopped("timeout")
 
 
+class WorkerSteeringWriteTests(unittest.TestCase):
+    """A steering message whose write fails must go back to the queue.
+
+    Regression: more_messages claimed the event into the run before the write
+    was attempted, so a failed write (claude had already replied and exited)
+    left the id in the run and it was marked done — a message claude never
+    saw, silently lost.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._paths = db.DB_PATH, db.OLD_DB_PATH
+        db.DB_PATH = os.path.join(self.tmp.name, "jothe.db")
+        db.OLD_DB_PATH = os.path.join(self.tmp.name, "kova.db")
+        self.conn = db.connect()
+        self._check, self._run_turn = worker.memory.check, worker.run_turn
+        self._history_log = worker.history.log
+        worker.memory.check = lambda: []
+        worker.history.log = lambda *a, **k: None
+
+    def tearDown(self):
+        worker.memory.check, worker.run_turn = self._check, self._run_turn
+        worker.history.log = self._history_log
+        self.conn.close()
+        db.DB_PATH, db.OLD_DB_PATH = self._paths
+        self.tmp.cleanup()
+
+    def _run_with_mid_run_message(self, steered):
+        """First message runs; a second arrives mid-run and is claimed for
+        steering. `steered` says whether its write into claude landed."""
+        first_id = db.enqueue(self.conn, "first thing", source="telegram")
+        claimed = db.claim_run(self.conn)
+        second_id = db.enqueue(self.conn, "actually, also this", source="telegram")
+
+        def fake_run_turn(messages, more_messages, **kwargs):
+            items = more_messages()  # claims the second message for steering
+            self.assertEqual(items, [(second_id, "actually, also this")])
+            return {"ok": True, "reply": "done", "session_id": "s1",
+                    "error": None, "steered": ["actually, also this"] if steered else [],
+                    "steered_ids": [second_id] if steered else []}
+
+        worker.run_turn = fake_run_turn
+        with contextlib.redirect_stderr(io.StringIO()):
+            worker.run(self.conn, claimed)
+        return first_id, second_id
+
+    def test_failed_steering_write_requeues_the_message(self):
+        first_id, second_id = self._run_with_mid_run_message(steered=False)
+
+        self.assertEqual(db.get(self.conn, first_id)["status"], "done")
+        row = db.get(self.conn, second_id)
+        self.assertEqual(row["status"], "pending",
+                         "claude never saw it: must not be marked done")
+        self.assertEqual(row["attempts"], 0, "the claim must not burn an attempt")
+        self.assertIsNone(row["batch_id"])
+        outbox = self.conn.execute("SELECT * FROM outbox").fetchall()
+        self.assertEqual(len(outbox), 1)
+        self.assertEqual(outbox[0]["text"], "done")
+        # And it is claimable again as its own run.
+        self.assertEqual([e["id"] for e in db.claim_run(self.conn)], [second_id])
+
+    def test_successful_steering_write_completes_both(self):
+        first_id, second_id = self._run_with_mid_run_message(steered=True)
+
+        self.assertEqual(db.get(self.conn, first_id)["status"], "done")
+        self.assertEqual(db.get(self.conn, second_id)["status"], "done")
+        outbox = self.conn.execute("SELECT * FROM outbox").fetchall()
+        self.assertEqual(len(outbox), 1, "one reply for the whole run")
+
+
 class TelegramControlTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
