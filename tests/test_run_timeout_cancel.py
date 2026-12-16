@@ -43,16 +43,21 @@ class _BlockingLines:
     def __next__(self):
         if self.lines:
             return self.lines.pop(0)
-        self.released.wait(30)  # a hang, unless the harness stops us
+        # A hang, unless the harness stops us. Bounded at 3s (10x the test
+        # deadlines) so a broken deadline fails in seconds, not half a minute.
+        self.released.wait(3)
         raise StopIteration
 
 
 class _FakeStdin:
-    def __init__(self):
+    def __init__(self, fail_after=None):
         self.written = []
         self.closed = False
+        self.fail_after = fail_after  # writes after this many raise BrokenPipe
 
     def write(self, text):
+        if self.fail_after is not None and len(self.written) >= self.fail_after:
+            raise BrokenPipeError("claude already exited")
         self.written.append(text)
 
     def flush(self):
@@ -62,12 +67,28 @@ class _FakeStdin:
         self.closed = True
 
 
+class _DelayedLines:
+    """stdout that answers after a delay, then exits."""
+
+    def __init__(self, lines, delay=0.25):
+        self.lines = list(lines)
+        self.delay = delay
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.lines:
+            time.sleep(self.delay)  # still working: steering can land first
+            return self.lines.pop(0)
+        raise StopIteration  # answered, then exited
+
+
 class _FakeProc:
     """The Popen/RemoteClaude shape _stream_once uses, hanging by default."""
 
-    def __init__(self, lines=()):
-        self.stdin = _FakeStdin()
-        self.stdout = _BlockingLines(lines)
+    def __init__(self, lines=(), stdin=None, stdout=None):
+        self.stdin = stdin or _FakeStdin()
+        self.stdout = stdout or _BlockingLines(lines)
         self.stderr = iter(())
         self.terminated = False
         self.killed = False
@@ -103,18 +124,22 @@ class StreamTimeoutTests(unittest.TestCase):
         jothe_core.memory.system_prompt = self._system
         jothe_core.spawn = self._spawn
 
-    def _run(self, proc, **kwargs):
+    def _run(self, proc, more_messages=lambda: [], steered=None,
+             steered_ids=None, **kwargs):
         jothe_core.spawn = lambda cmd, env: proc
         with contextlib.redirect_stderr(io.StringIO()):
             return jothe_core._stream_once(
-                "claude", "hi", "sonnet", {}, None, lambda: [], [], [],
-                seed_context=False, **kwargs)
+                "claude", "hi", "sonnet", {}, None, more_messages,
+                steered if steered is not None else [], [],
+                seed_context=False, steered_ids=steered_ids, **kwargs)
 
     def test_hanging_run_times_out_and_is_terminated(self):
         proc = _FakeProc()
         started = time.monotonic()
         result = self._run(proc, timeout_secs=0.3)
-        self.assertLess(time.monotonic() - started, 5)
+        # Well under the fake's 3s hang: returning only when claude gives up
+        # on its own (deadline broken) must fail here, not pass as a timeout.
+        self.assertLess(time.monotonic() - started, 2)
         self.assertFalse(result["ok"])
         self.assertEqual(result["failure_kind"], "timeout")
         self.assertTrue(proc.terminated)
@@ -122,8 +147,11 @@ class StreamTimeoutTests(unittest.TestCase):
     def test_cancel_stops_the_run(self):
         proc = _FakeProc()
         deadline = time.monotonic() + 0.2
+        started = time.monotonic()
         result = self._run(proc, timeout_secs=60,
                            should_cancel=lambda: time.monotonic() >= deadline)
+        self.assertLess(time.monotonic() - started, 2,
+                        "cancel must stop the run promptly, not at the deadline")
         self.assertFalse(result["ok"])
         self.assertEqual(result["failure_kind"], "cancelled")
         self.assertTrue(proc.terminated)
@@ -137,9 +165,61 @@ class StreamTimeoutTests(unittest.TestCase):
         self.assertEqual(result["reply"], "done")
         self.assertTrue(proc.terminated)
 
+    def test_steering_id_recorded_only_when_the_write_lands(self):
+        # The worker requeues claimed steering ids missing from steered_ids,
+        # so recording one whose write failed would silently lose a message,
+        # and not recording one that landed would answer it twice.
+        for fail_after, expected_ids in ((None, [42]), (1, [])):
+            # fail_after=1: the prompt write lands, the steering write breaks.
+            proc = _FakeProc(stdin=_FakeStdin(fail_after=fail_after),
+                             stdout=_DelayedLines([_result_line("done")]))
+            steered, steered_ids = [], []
+            sent = iter([[(42, "actually, also this")]])
+            result = self._run(proc, more_messages=lambda: next(sent, []),
+                               steered=steered, steered_ids=steered_ids,
+                               timeout_secs=10)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["reply"], "done")
+            self.assertEqual(steered_ids, expected_ids)
+            self.assertEqual(steered,
+                             ["actually, also this"] if expected_ids else [])
+            if expected_ids:
+                self.assertIn("actually, also this", proc.stdin.written[-1])
+
+    def test_real_hanging_process_is_killed_at_the_deadline(self):
+        # No fakes: a real child process that never answers must be dead
+        # when _stream_once returns, or the worker is blocked behind it.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = os.path.join(tmp, "pid")
+            script = os.path.join(tmp, "fake-claude")
+            with open(script, "w") as f:
+                f.write("#!/bin/sh\n"
+                        f"echo $$ > {pid_file}\n"
+                        "exec /bin/sleep 3\n")  # bounded: a broken deadline
+            os.chmod(script, 0o755)          # fails this test in 3s, not 60
+            jothe_core.spawn = self._spawn  # the real Popen spawn
+            started = time.monotonic()
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = jothe_core._stream_once(
+                    script, "hi", "sonnet", {}, None, lambda: [], [], [],
+                    seed_context=False, timeout_secs=0.5)
+            self.assertLess(time.monotonic() - started, 2.5)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["failure_kind"], "timeout")
+            with open(pid_file) as f:
+                pid = int(f.read())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
     def test_timeout_env_parsing(self):
         with mock.patch.dict(os.environ, {"JOTHE_RUN_TIMEOUT_SECS": "90"}):
             self.assertEqual(jothe_core.run_timeout_secs(), 90)
+        with mock.patch.dict(os.environ, {"JOTHE_TASK_TIMEOUT_SECS": "123"}):
+            self.assertEqual(jothe_core.task_timeout_secs(), 123)
+        with mock.patch.dict(os.environ, {"JOTHE_TASK_TIMEOUT_SECS": "soon"}):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(jothe_core.task_timeout_secs(),
+                                 jothe_core.DEFAULT_TASK_TIMEOUT_SECS)
         for bad in ("", "soon", "0", "-5"):
             with mock.patch.dict(os.environ, {"JOTHE_RUN_TIMEOUT_SECS": bad}):
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -289,6 +369,34 @@ class WorkerStoppedRunTests(unittest.TestCase):
     def test_timed_out_run(self):
         self._stopped("timeout")
 
+    def test_worker_wires_the_db_cancel_flag_into_the_run(self):
+        # Telegram flags the batch in the DB; the worker must hand run_turn a
+        # should_cancel that actually reads that flag, and must not claim new
+        # steering messages into a run that is being cancelled.
+        first_id = db.enqueue(self.conn, "long thing", source="telegram")
+        claimed = db.claim_run(self.conn)
+        second_id = db.enqueue(self.conn, "queued behind it", source="telegram")
+        db.request_cancel(self.conn, claimed[0]["batch_id"])
+        seen = {}
+
+        def fake_run_turn(messages, more_messages, **kwargs):
+            seen["cancel"] = kwargs["should_cancel"]()
+            seen["steering"] = more_messages()
+            return {"ok": False, "failure_kind": "cancelled",
+                    "error": "cancelled", "steered_ids": []}
+
+        worker.run_turn = fake_run_turn
+        with contextlib.redirect_stderr(io.StringIO()):
+            worker.run(self.conn, claimed)
+        self.assertTrue(seen["cancel"],
+                        "worker never told run_turn about the /cancel flag")
+        self.assertEqual(seen["steering"], [],
+                         "new messages must stay queued for the next run")
+        self.assertEqual(db.get(self.conn, first_id)["status"], "failed")
+        row = db.get(self.conn, second_id)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["attempts"], 0)
+
 
 class WorkerSteeringWriteTests(unittest.TestCase):
     """A steering message whose write fails must go back to the queue.
@@ -415,24 +523,29 @@ class TelegramControlTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
-    def test_remote_claude_terminate_and_wait_timeout(self):
+    def test_remote_claude_terminate_hangs_up_the_socket(self):
+        # Observable behaviour, not mock calls: terminate() must hang up so
+        # the runner sees the disconnect (its heartbeat send then fails and
+        # it kills claude). The peer end seeing EOF is that hang-up.
         remote = object.__new__(runner.RemoteClaude)
-        remote.sock = mock.Mock()
+        remote.sock, peer = socket.socketpair()
         remote.returncode = None
         remote._done = threading.Event()
         remote._terminating = False
-        self.assertIsNone(remote.poll())
-        with self.assertRaises(subprocess.TimeoutExpired):
-            remote.wait(timeout=0.01)
-        remote.terminate()
-        self.assertTrue(remote._terminating)
-        remote.sock.shutdown.assert_called_once()
-        remote.sock.close.assert_called_once()
-        remote.returncode = -1
-        remote._done.set()
-        self.assertEqual(remote.wait(timeout=1), -1)
-        remote.terminate()  # already done: a no-op, like Popen
-        remote.sock.close.assert_called_once()
+        try:
+            self.assertIsNone(remote.poll())
+            with self.assertRaises(subprocess.TimeoutExpired):
+                remote.wait(timeout=0.01)
+            remote.terminate()
+            peer.settimeout(2)
+            self.assertEqual(peer.recv(1), b"", "runner never saw a hang-up")
+            remote.terminate()  # idempotent, like Popen.terminate()
+            remote.returncode = -1
+            remote._done.set()
+            self.assertEqual(remote.wait(timeout=1), -1)
+            self.assertEqual(remote.poll(), -1)
+        finally:
+            peer.close()
 
     def test_runner_kills_silent_claude_when_worker_disconnects(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -459,7 +572,7 @@ class RunnerTests(unittest.TestCase):
                 with open(pid_file) as f:
                     pid = int(f.read())
                 client_sock.close()  # the worker hangs up (timeout / /cancel)
-                handler.join(timeout=10)
+                handler.join(timeout=5)
                 self.assertFalse(handler.is_alive(),
                                  "runner kept a silent claude after disconnect")
                 with self.assertRaises(ProcessLookupError):
