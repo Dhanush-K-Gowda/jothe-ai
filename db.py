@@ -463,8 +463,12 @@ def status_snapshot(conn: sqlite3.Connection) -> dict:
         "outbox_waiting": count("SELECT COUNT(*) FROM outbox WHERE status = 'pending'"),
         "approvals_waiting": count(
             "SELECT COUNT(*) FROM approvals WHERE status = 'pending'"),
+        # The person's next timer, not Jothe's own: system timers ('/dream',
+        # '/commit', see is_system) are excluded, or the hourly /commit would
+        # almost always be what /status reports instead of their reminder.
         "next_timer": conn.execute(
             "SELECT * FROM timers WHERE status = 'active' "
+            "AND substr(prompt, 1, 1) <> '/' "
             "ORDER BY next_fire_at, id LIMIT 1").fetchone(),
     }
 

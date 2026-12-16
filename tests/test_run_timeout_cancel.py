@@ -235,6 +235,21 @@ class DbControlTests(unittest.TestCase):
         self.assertEqual(snap["next_timer"]["prompt"], "Remind the user to stretch")
         self.assertEqual(db.get(self.conn, running_id)["status"], "processing")
 
+    def test_status_snapshot_next_timer_skips_system_timers(self):
+        # /commit (hourly) and /dream (nightly) are Jothe's own schedules;
+        # /status must report the person's next reminder, not those.
+        db.add_timer(self.conn, "cron", "/commit", "none",
+                     datetime.now() + timedelta(minutes=5), cron="0 * * * *")
+        db.add_timer(self.conn, "cron", "/dream", "none",
+                     datetime.now() + timedelta(minutes=10), cron="0 3 * * *")
+        self.assertIsNone(db.status_snapshot(self.conn)["next_timer"],
+                          "only system timers: /status should say none")
+        db.add_timer(self.conn, "once", "Remind the user to stretch", "telegram",
+                     datetime.now() + timedelta(hours=1))
+        snap = db.status_snapshot(self.conn)
+        self.assertEqual(snap["next_timer"]["prompt"],
+                         "Remind the user to stretch")
+
 
 class WorkerStoppedRunTests(unittest.TestCase):
     """Timeout/cancel: one attempt, terminal, and the person is told."""
