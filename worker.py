@@ -12,7 +12,11 @@ through Claude, and writes the reply back.
 - Every event in a run gets the same reply and the same batch_id.
 - Messages arriving after the run's first result wait for the next run.
 - Timers (set by Claude through mcp_server.py) are checked every tick; due ones
-  become events with kind='timer' and run alone.
+  become events with kind='timer' and run alone. A bad timer row is quarantined
+  (cancelled, error recorded) instead of crashing the loop.
+- A failed run retries after exponential backoff with jitter (db.next_attempt_at),
+  not immediately; a permanent error (bad auth, no credit) fails at once and
+  the person is told then, not after three identical failures.
 - A run has a deadline (JOTHE_RUN_TIMEOUT_SECS) and /cancel on Telegram stops
   it via a flag in the DB (db.controls) that is polled while it runs. A run
   stopped either way is finished for good, not retried, and the person is told.
@@ -45,6 +49,11 @@ IDLE_POLL_SECS = 1   # how long to sleep when the queue is empty
 # their chat, and an upstream error can carry a token, a path or worse. The log has it.
 FAILED_NOTE = (f"I couldn't finish that one after {db.MAX_ATTEMPTS} tries. "
                "Send it again if you want another go.")
+# Permanent failure (auth/billing/model): no retries were burned, and sending
+# it again won't help until the setup is fixed. Say that, still with no error text.
+PERMANENT_NOTE = ("I couldn't finish that one, and retrying won't help: it looks "
+                  "like a setup problem (login, billing or model). "
+                  "Fix that, then send it again.")
 # Stopped on purpose (deadline, or the person said /cancel): say so plainly,
 # and do not retry — a retry would hang again or ignore the /cancel.
 STOPPED_NOTES = {
@@ -141,8 +150,11 @@ def run(conn, events) -> None:
             # Nobody answers a failed run, so nothing would reach the person: on Telegram they
             # see the 👀 reaction, then "typing...", then silence, which reads as a long think.
             # One outbox row per channel the run came from, delivered by that channel's sender.
+            # A permanent error lands here on the first attempt, so this is also
+            # the "notify at once instead of retrying" path.
+            note = PERMANENT_NOTE if db.is_permanent_error(result["error"]) else FAILED_NOTE
             for source, i in failed.items():
-                out_id = db.add_outbox(conn, source, FAILED_NOTE, batch_id)
+                out_id = db.add_outbox(conn, source, note, batch_id)
                 log(f"Run {batch_id} failed: event #{i} gave up -> outbox {out_id} ({source})")
     finally:
         db.clear_cancel(conn, batch_id)  # spent, however the run ended
@@ -175,8 +187,15 @@ def main() -> None:
         while True:
             # Due timers become ordinary events (kind='timer'), so they queue and run
             # like messages. While a run is going, timers wait until it ends.
-            for timer_id, event_id in db.fire_due_timers(conn):
-                log(f"Timer #{timer_id} fired -> event #{event_id}")
+            # Bad timer rows are quarantined inside fire_due_timers; this guard
+            # is for anything else (a locked DB): log and tick again, don't die.
+            try:
+                for timer_id, event_id in db.fire_due_timers(conn):
+                    log(f"Timer #{timer_id} fired -> event #{event_id}")
+            except Exception as e:
+                log(f"Timer check failed, will retry next tick: {type(e).__name__}: {e}")
+                time.sleep(IDLE_POLL_SECS)
+                continue
             events = db.claim_run(conn)
             if not events:
                 time.sleep(IDLE_POLL_SECS)

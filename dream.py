@@ -80,8 +80,21 @@ def run(conn, event, should_cancel=None) -> None:
             db.add_outbox(conn, event["source"], note, batch_id)
         log(f"Dream {batch_id} {result['failure_kind']}: {result['error'][:200]}")
     else:
+        # db.fail backs off before a retry, and fails a permanent error (bad
+        # auth...) at once instead of burning opus runs on it. Either way the
+        # window is untouched: the next dream reviews the same span.
         status = db.fail(conn, event["id"], result["error"])
         log(f"Dream {batch_id} failed -> {status}: {result['error'][:200]}")
+        if status == "failed" and event["source"] != "none":
+            # A person asked for this dream: tell them now, not never. The
+            # nightly dream (source 'none') has nobody to tell; the log has it.
+            note = ("Dreaming failed, and retrying won't help: it looks like a "
+                    "setup problem (login, billing or model). The next dream "
+                    "will review the same window."
+                    if db.is_permanent_error(result["error"]) else
+                    "Dreaming failed after retries. The next dream will "
+                    "review the same window.")
+            db.add_outbox(conn, event["source"], note, batch_id)
 
 
 def _cleanup_if_oversized(result: dict, batch_id: str, model: str,
@@ -111,10 +124,30 @@ def _cleanup_if_oversized(result: dict, batch_id: str, model: str,
     return result
 
 
-def enqueue_dream(conn, source: str = "none") -> int:
-    """Queue a dream now. source = where the summary goes ('none' = store only)."""
-    return conn.execute("INSERT INTO events (source, message, kind, model) "
-                        "VALUES (?, '/dream', 'dream', ?)", (source, DREAM_MODEL)).lastrowid
+def enqueue_dream(conn, source: str = "none",
+                  telegram_update_id: int | None = None) -> int | None:
+    """
+    Queue a dream now. source = where the summary goes ('none' = store only).
+    With telegram_update_id the dedupe row is written in the same transaction
+    (see db.enqueue), so a redelivered /dream queues one dream, not two.
+    Returns None for a redelivery.
+    """
+    if telegram_update_id is None:
+        return conn.execute("INSERT INTO events (source, message, kind, model) "
+                            "VALUES (?, '/dream', 'dream', ?)", (source, DREAM_MODEL)).lastrowid
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not db.record_telegram_update(conn, telegram_update_id):
+            conn.execute("ROLLBACK")
+            return None
+        event_id = conn.execute("INSERT INTO events (source, message, kind, model) "
+                                "VALUES (?, '/dream', 'dream', ?)",
+                                (source, DREAM_MODEL)).lastrowid
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return event_id
 
 
 if __name__ == "__main__":

@@ -5,11 +5,20 @@ SQLite inbox/outbox for Jothe.
 
 events lifecycle:
     pending -> processing -> done
-                          -> pending (retry, attempts < MAX_ATTEMPTS)
-                          -> failed  (attempts used up)
+                          -> pending (retry after next_attempt_at: exponential
+                             backoff with jitter, attempts < MAX_ATTEMPTS)
+                          -> failed  (attempts used up, or a permanent error
+                             like bad auth, which retrying cannot fix)
 
 outbox lifecycle:
-    pending -> sent | failed
+    pending -> sent | failed   (transient send errors retry with backoff up to
+                                OUTBOX_MAX_ATTEMPTS; chunks_sent remembers how
+                                much of a multi-chunk reply already arrived,
+                                so a retry never resends those chunks)
+
+telegram_updates: one row per Telegram update_id already handled. The row for
+a queued message is written in the SAME transaction as its event, so a crash
+after enqueue but before the offset file is saved cannot queue it twice.
 
 Replies live only in the outbox. One run = one final reply = one outbox row per channel,
 linked to its events by batch_id (plus any send_message updates sent mid-run).
@@ -27,16 +36,26 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from cron import Cron
-from jothe_core import DATA_DIR, STATE_DIR
+from jothe_core import DATA_DIR, STATE_DIR, is_permanent_error, log
 
 DB_PATH = os.path.join(STATE_DIR, "jothe.db")
 OLD_DB_PATH = os.path.join(DATA_DIR, "kova.db")   # the project's earlier name
 MAX_ATTEMPTS = 3
+# Retry delays: attempt 1 waits ~30-45s, attempt 2 ~60-90s (jitter on top of
+# doubling), so an outage does not burn every attempt within a minute.
+RETRY_BASE_SECS = 30
+RETRY_MAX_SECS = 30 * 60
+# Outbox sends are cheap and the person is waiting, so start sooner, but a
+# poison row must not block the queue forever either: ~an hour of retries.
+OUTBOX_MAX_ATTEMPTS = 10
+OUTBOX_BASE_SECS = 15
+OUTBOX_MAX_SECS = 15 * 60
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -52,6 +71,7 @@ CREATE TABLE IF NOT EXISTS events (
     batch_id    TEXT,                             -- run id: events answered by the same run
     kind        TEXT    NOT NULL DEFAULT 'chat',  -- chat (merged/steered); later: timer, memory...
     meta        TEXT,                             -- JSON, source-specific (telegram chat/message id)
+    next_attempt_at TEXT,                         -- UTC; a retry is not claimable before this
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
     started_at  TEXT,
     finished_at TEXT
@@ -69,6 +89,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     batch_id    TEXT,                             -- the run that produced it -> events.batch_id
     approval_id INTEGER,                          -- set: send with [Approve] [Deny] buttons
     error       TEXT,                             -- delivery error
+    attempts    INTEGER NOT NULL DEFAULT 0,       -- failed send attempts so far
+    next_attempt_at TEXT,                         -- UTC; not sendable before this
+    chunks_sent INTEGER NOT NULL DEFAULT 0,       -- chunks already delivered (see telegram.py)
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC
     sent_at     TEXT
 );
@@ -89,6 +112,7 @@ CREATE TABLE IF NOT EXISTS timers (
                   CHECK (status IN ('active', 'done', 'cancelled')),
     fire_count    INTEGER NOT NULL DEFAULT 0,
     last_fired_at TEXT,
+    error         TEXT,                             -- why a bad row was quarantined (cancelled)
     created_at    TEXT    NOT NULL DEFAULT (datetime('now'))   -- UTC
 );
 
@@ -117,6 +141,14 @@ CREATE TABLE IF NOT EXISTS controls (
     consumed_at TEXT                              -- set when the run has ended
 );
 CREATE INDEX IF NOT EXISTS idx_controls_batch ON controls (batch_id, consumed_at);
+
+-- Telegram delivers at-least-once: an update handled before a crash (but
+-- before the offset file caught up) is sent again. The primary key is the
+-- dedupe: recording an update twice is a no-op the caller can detect.
+CREATE TABLE IF NOT EXISTS telegram_updates (
+    update_id INTEGER PRIMARY KEY,
+    seen_at   TEXT NOT NULL DEFAULT (datetime('now'))   -- UTC
+);
 """
 
 
@@ -152,8 +184,19 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
     if "meta" not in cols:
         conn.execute("ALTER TABLE events ADD COLUMN meta TEXT")
-    if "approval_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}:
+    if "next_attempt_at" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN next_attempt_at TEXT")
+    outbox_cols = {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}
+    if "approval_id" not in outbox_cols:
         conn.execute("ALTER TABLE outbox ADD COLUMN approval_id INTEGER")
+    if "attempts" not in outbox_cols:
+        conn.execute("ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    if "next_attempt_at" not in outbox_cols:
+        conn.execute("ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT")
+    if "chunks_sent" not in outbox_cols:
+        conn.execute("ALTER TABLE outbox ADD COLUMN chunks_sent INTEGER NOT NULL DEFAULT 0")
+    if "error" not in {row["name"] for row in conn.execute("PRAGMA table_info(timers)")}:
+        conn.execute("ALTER TABLE timers ADD COLUMN error TEXT")
     if "response" in cols:
         # Replies moved to the outbox. Copy old ones over (one per run) before dropping,
         # so no history is lost. They were already shown, so mark them 'sent'.
@@ -173,13 +216,57 @@ def _migrate(conn: sqlite3.Connection) -> None:
             raise
 
 
+def backoff_delay(attempts: int, base: float, cap: float) -> float:
+    """Seconds to wait after failure number `attempts` (1-based): base, 2*base,
+    4*base... capped, plus up to 50% jitter so retries don't land in lockstep."""
+    return min(cap, base * 2 ** max(attempts - 1, 0)) * random.uniform(1.0, 1.5)
+
+
+def _after(secs: float) -> str:
+    """UTC timestamp `secs` from now, in the DB's datetime('now') shape."""
+    return (datetime.now(timezone.utc) + timedelta(seconds=secs)).strftime(TIME_FMT)
+
+
+def telegram_update_seen(conn: sqlite3.Connection, update_id: int) -> bool:
+    return conn.execute("SELECT 1 FROM telegram_updates WHERE update_id = ?",
+                        (update_id,)).fetchone() is not None
+
+
+def record_telegram_update(conn: sqlite3.Connection, update_id: int) -> bool:
+    """Mark an update handled. False when it was already recorded (a redelivery)."""
+    return conn.execute("INSERT OR IGNORE INTO telegram_updates (update_id) VALUES (?)",
+                        (update_id,)).rowcount == 1
+
+
 def enqueue(conn: sqlite3.Connection, message: str, source: str = "cli",
-            model: str | None = None, meta: dict | None = None) -> int:
-    cur = conn.execute(
-        "INSERT INTO events (source, message, model, meta) VALUES (?, ?, ?, ?)",
-        (source, message, model, json.dumps(meta) if meta else None),
-    )
-    return cur.lastrowid
+            model: str | None = None, meta: dict | None = None,
+            telegram_update_id: int | None = None) -> int | None:
+    """
+    Queue an event. With telegram_update_id, the dedupe row and the event are
+    written in one transaction: a crash between enqueue and saving Telegram's
+    offset replays the update, record_telegram_update then reports it seen,
+    and this returns None instead of queueing the message a second time.
+    """
+    if telegram_update_id is None:
+        cur = conn.execute(
+            "INSERT INTO events (source, message, model, meta) VALUES (?, ?, ?, ?)",
+            (source, message, model, json.dumps(meta) if meta else None),
+        )
+        return cur.lastrowid
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not record_telegram_update(conn, telegram_update_id):
+            conn.execute("ROLLBACK")
+            return None
+        event_id = conn.execute(
+            "INSERT INTO events (source, message, model, meta) VALUES (?, ?, ?, ?)",
+            (source, message, model, json.dumps(meta) if meta else None),
+        ).lastrowid
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return event_id
 
 
 def processing_events(conn: sqlite3.Connection, source: str) -> list[sqlite3.Row]:
@@ -199,8 +286,12 @@ def _claim(conn: sqlite3.Connection, where: str, params: tuple, batch_id: str) -
     """
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # A retry still backing off (next_attempt_at in the future) is pending
+        # but not claimable yet, whatever the caller asked for.
         ids = [r["id"] for r in conn.execute(
-            f"SELECT id FROM events WHERE status = 'pending' AND {where} ORDER BY id", params)]
+            f"SELECT id FROM events WHERE status = 'pending' "
+            f"AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now')) "
+            f"AND {where} ORDER BY id", params)]
         if ids:
             marks = ",".join("?" * len(ids))
             conn.execute(
@@ -219,27 +310,45 @@ def _claim(conn: sqlite3.Connection, where: str, params: tuple, batch_id: str) -
     ).fetchall()
 
 
+# Chat stays in order: while an older chat message is backing off before its
+# retry, newer chat messages wait behind it (and batch with its retry) instead
+# of being answered first. Non-chat events are unaffected: a backing-off dream
+# must not block the person, and vice versa.
+_CHAT_CLAIMABLE = (
+    "kind = 'chat' AND id < COALESCE((SELECT MIN(id) FROM events "
+    "WHERE status = 'pending' AND kind = 'chat' "
+    "AND next_attempt_at > datetime('now')), 9223372036854775807)")
+
+
 def claim_run(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """
-    Start a run. Batch: if the oldest pending event is a chat message, claim EVERY
-    pending chat message (they're all from you, so a burst is one thought).
-    A non-chat event (timers, memory jobs - later) is claimed alone.
-    Never waits for more events. Returns [] if the queue is empty.
+    Start a run. Batch: if the oldest claimable event is a chat message, claim EVERY
+    claimable chat message (they're all from you, so a burst is one thought).
+    A non-chat event (timers, memory jobs - later) is claimed alone. Events
+    backing off before a retry are skipped until next_attempt_at.
+    Never waits for more events. Returns [] if nothing is claimable.
     """
     first = conn.execute(
-        "SELECT id, kind FROM events WHERE status = 'pending' ORDER BY id LIMIT 1"
+        "SELECT id, kind FROM events WHERE status = 'pending' "
+        "AND (next_attempt_at IS NULL OR next_attempt_at <= datetime('now')) "
+        # Chat queued behind a backing-off chat retry is not claimable yet
+        # either; skip it so a due timer/dream behind it can still run.
+        "AND (kind <> 'chat' OR id < COALESCE((SELECT MIN(id) FROM events "
+        "     WHERE status = 'pending' AND kind = 'chat' "
+        "     AND next_attempt_at > datetime('now')), 9223372036854775807)) "
+        "ORDER BY id LIMIT 1"
     ).fetchone()
     if first is None:
         return []
     batch_id = uuid.uuid4().hex[:8]  # groups everything answered by this run
     if first["kind"] == "chat":
-        return _claim(conn, "kind = 'chat'", (), batch_id)
+        return _claim(conn, _CHAT_CLAIMABLE, (), batch_id)
     return _claim(conn, "id = ?", (first["id"],), batch_id)
 
 
 def claim_more(conn: sqlite3.Connection, batch_id: str) -> list[sqlite3.Row]:
     """Steering: claim chat messages that arrived while the run is going, into the same batch."""
-    return _claim(conn, "kind = 'chat'", (), batch_id)
+    return _claim(conn, _CHAT_CLAIMABLE, (), batch_id)
 
 
 def release_events(conn: sqlite3.Connection, ids: list[int]) -> None:
@@ -256,7 +365,8 @@ def release_events(conn: sqlite3.Connection, ids: list[int]) -> None:
     marks = ",".join("?" * len(ids))
     conn.execute(
         f"UPDATE events SET status = 'pending', attempts = MAX(attempts - 1, 0), "
-        f"batch_id = NULL, started_at = NULL, error = NULL, finished_at = NULL "
+        f"batch_id = NULL, started_at = NULL, error = NULL, finished_at = NULL, "
+        f"next_attempt_at = NULL "
         f"WHERE id IN ({marks}) AND status = 'processing'", ids)
 
 
@@ -336,9 +446,21 @@ def outbox_for_batch(conn: sqlite3.Connection, batch_id: str, channel: str) -> l
 
 
 def pending_outbox(conn: sqlite3.Connection, channel: str) -> list[sqlite3.Row]:
-    return conn.execute(
+    """
+    Sendable rows for a channel, oldest first, stopping at the first row still
+    backing off: replies keep their order, so a newer one never jumps ahead
+    of an older one waiting out its retry delay.
+    """
+    rows = conn.execute(
         "SELECT * FROM outbox WHERE channel = ? AND status = 'pending' ORDER BY id", (channel,)
     ).fetchall()
+    now = datetime.now(timezone.utc).strftime(TIME_FMT)
+    sendable = []
+    for row in rows:
+        if row["next_attempt_at"] and row["next_attempt_at"] > now:
+            break
+        sendable.append(row)
+    return sendable
 
 
 def events_for_batch(conn: sqlite3.Connection, batch_id: str) -> list[sqlite3.Row]:
@@ -350,29 +472,78 @@ def events_for_batch(conn: sqlite3.Connection, batch_id: str) -> list[sqlite3.Ro
 
 def mark_sent(conn: sqlite3.Connection, outbox_id: int) -> None:
     conn.execute(
-        "UPDATE outbox SET status = 'sent', sent_at = datetime('now'), error = NULL "
-        "WHERE id = ? AND status = 'pending'",
+        "UPDATE outbox SET status = 'sent', sent_at = datetime('now'), error = NULL, "
+        "next_attempt_at = NULL WHERE id = ? AND status = 'pending'",
         (outbox_id,),
     )
 
 
 def mark_outbox_failed(conn: sqlite3.Connection, outbox_id: int, error: str) -> None:
     conn.execute(
-        "UPDATE outbox SET status = 'failed', error = ? WHERE id = ? AND status = 'pending'",
+        "UPDATE outbox SET status = 'failed', error = ?, next_attempt_at = NULL "
+        "WHERE id = ? AND status = 'pending'",
         (error, outbox_id),
     )
 
 
-def fail(conn: sqlite3.Connection, event_id: int, error: str) -> str:
-    """Record a failure. Back to 'pending' if attempts remain, else 'failed'. Returns new status."""
-    row = conn.execute("SELECT attempts FROM events WHERE id = ?", (event_id,)).fetchone()
-    status = "pending" if row["attempts"] < MAX_ATTEMPTS else "failed"
+def record_outbox_chunk(conn: sqlite3.Connection, outbox_id: int, chunks_sent: int) -> None:
+    """
+    A chunk of a multi-chunk reply arrived: remember before sending the next,
+    so a failure (or crash) part-way resumes after it instead of resending
+    chunks the person already has. Only ever moves forward.
+    """
     conn.execute(
-        "UPDATE events SET status = ?, error = ?, "
-        "finished_at = CASE WHEN ? = 'failed' THEN datetime('now') END WHERE id = ?",
-        (status, error, status, event_id),
-    )
-    return status
+        "UPDATE outbox SET chunks_sent = MAX(chunks_sent, ?) "
+        "WHERE id = ? AND status = 'pending'", (chunks_sent, outbox_id))
+
+
+def fail_outbox(conn: sqlite3.Connection, outbox_id: int, error: str,
+                permanent: bool = False, retry_after: float | None = None) -> str:
+    """
+    Record a failed send. Permanent errors and OUTBOX_MAX_ATTEMPTS give up
+    ('failed'); anything else backs off exponentially with jitter, honouring
+    Telegram's 429 retry_after when it asks for longer. Returns new status.
+    """
+    row = conn.execute("SELECT attempts FROM outbox WHERE id = ?", (outbox_id,)).fetchone()
+    attempts = row["attempts"] + 1
+    if permanent or attempts >= OUTBOX_MAX_ATTEMPTS:
+        conn.execute(
+            "UPDATE outbox SET status = 'failed', attempts = ?, error = ?, "
+            "next_attempt_at = NULL WHERE id = ? AND status = 'pending'",
+            (attempts, error, outbox_id))
+        return "failed"
+    delay = backoff_delay(attempts, OUTBOX_BASE_SECS, OUTBOX_MAX_SECS)
+    if retry_after:
+        delay = max(delay, retry_after)
+    conn.execute(
+        "UPDATE outbox SET attempts = ?, error = ?, next_attempt_at = ? "
+        "WHERE id = ? AND status = 'pending'",
+        (attempts, error, _after(delay), outbox_id))
+    return "pending"
+
+
+def fail(conn: sqlite3.Connection, event_id: int, error: str,
+         permanent: bool | None = None) -> str:
+    """
+    Record a failure. Back to 'pending' after an exponential-backoff delay if
+    attempts remain, else 'failed'. A permanent error (bad auth, no credit:
+    see jothe_core.is_permanent_error, used when `permanent` is not given)
+    fails at once, so the caller can tell the person now instead of after
+    MAX_ATTEMPTS identical failures. Returns new status.
+    """
+    if permanent is None:
+        permanent = is_permanent_error(error)
+    row = conn.execute("SELECT attempts FROM events WHERE id = ?", (event_id,)).fetchone()
+    if permanent or row["attempts"] >= MAX_ATTEMPTS:
+        conn.execute(
+            "UPDATE events SET status = 'failed', error = ?, next_attempt_at = NULL, "
+            "finished_at = datetime('now') WHERE id = ?", (error, event_id))
+        return "failed"
+    delay = backoff_delay(row["attempts"], RETRY_BASE_SECS, RETRY_MAX_SECS)
+    conn.execute(
+        "UPDATE events SET status = 'pending', error = ?, next_attempt_at = ?, "
+        "finished_at = NULL WHERE id = ?", (error, _after(delay), event_id))
+    return "pending"
 
 
 def finish_failed(conn: sqlite3.Connection, ids: list[int], error: str) -> None:
@@ -385,8 +556,8 @@ def finish_failed(conn: sqlite3.Connection, ids: list[int], error: str) -> None:
         return
     marks = ",".join("?" * len(ids))
     conn.execute(
-        f"UPDATE events SET status = 'failed', error = ?, finished_at = datetime('now') "
-        f"WHERE id IN ({marks})", (error, *ids))
+        f"UPDATE events SET status = 'failed', error = ?, next_attempt_at = NULL, "
+        f"finished_at = datetime('now') WHERE id IN ({marks})", (error, *ids))
 
 
 def reset_stuck(conn: sqlite3.Connection) -> int:
@@ -528,6 +699,9 @@ def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
     Turn every due timer into an event (kind='timer'), in one transaction.
     once -> done. cron -> next time AFTER NOW, so if the worker was down for a while,
     missed runs collapse into a single catch-up run instead of a burst.
+    A bad row (unparseable cron, a date that never fires) is quarantined:
+    cancelled with the error recorded, logged, and the rest still fire.
+    One corrupt timer must not crash the worker loop every tick forever.
     Returns [(timer_id, event_id)].
     """
     fired = []
@@ -536,6 +710,19 @@ def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
         due = conn.execute("SELECT * FROM timers WHERE status = 'active' "
                            "AND next_fire_at <= datetime('now') ORDER BY next_fire_at, id").fetchall()
         for t in due:
+            try:
+                if t["kind"] == "once":
+                    status, nxt = "done", t["next_fire_at"]
+                elif t["kind"] == "cron":
+                    status, nxt = "active", to_utc(Cron(t["cron"] or "").next_after(datetime.now()))
+                else:
+                    raise ValueError(f"unknown timer kind {t['kind']!r}")
+            except Exception as e:
+                conn.execute(
+                    "UPDATE timers SET status = 'cancelled', error = ? WHERE id = ?",
+                    (f"{type(e).__name__}: {e}", t["id"]))
+                log(f"Timer #{t['id']} quarantined (cancelled): {e}")
+                continue
             if is_system(t["prompt"]):
                 # Harness command (e.g. /dream): handled by the worker, goes in as is.
                 kind, message = t["prompt"][1:], t["prompt"]
@@ -545,13 +732,10 @@ def fire_due_timers(conn: sqlite3.Connection) -> list[tuple[int, int]]:
                 "INSERT INTO events (source, message, kind, model, meta) VALUES (?, ?, ?, ?, ?)",
                 (t["channel"], message, kind, t["model"], json.dumps({"timer_id": t["id"]})),
             ).lastrowid
-            if t["kind"] == "once":
-                status, nxt = "done", t["next_fire_at"]
-            else:
-                status, nxt = "active", to_utc(Cron(t["cron"]).next_after(datetime.now()))
             conn.execute(
                 "UPDATE timers SET status = ?, next_fire_at = ?, fire_count = fire_count + 1, "
-                "last_fired_at = datetime('now') WHERE id = ?", (status, nxt, t["id"]))
+                "last_fired_at = datetime('now'), error = NULL WHERE id = ?",
+                (status, nxt, t["id"]))
             fired.append((t["id"], event_id))
         conn.execute("COMMIT")
     except Exception:

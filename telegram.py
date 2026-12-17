@@ -15,6 +15,11 @@ Jothe Telegram bridge: the telegram source AND the telegram sender, in one proce
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
   message in that run) and marks them sent; approval rows get the two buttons. Reacts 👀 to a message once the worker
   picks it up, and shows "typing..." while Jothe works.
+- Delivery is at-least-once both ways, so both sides dedupe: incoming updates
+  are recorded by update_id in the DB (in the same transaction as the queued
+  event), and a multi-chunk reply records chunks_sent after each chunk, so a
+  retry resumes mid-reply instead of resending what already arrived. Send
+  failures back off (db.fail_outbox), honouring Telegram's 429 retry_after.
 
 Setup (see README): put TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_CHAT_ID in .envrc.
 
@@ -55,9 +60,10 @@ ALLOWED_CHAT = os.environ.get("TELEGRAM_ALLOWED_CHAT_ID", "")
 
 
 class TelegramError(Exception):
-    def __init__(self, msg: str, permanent: bool):
+    def __init__(self, msg: str, permanent: bool, retry_after: float | None = None):
         super().__init__(msg)
         self.permanent = permanent  # 4xx: retrying won't help
+        self.retry_after = retry_after  # 429: Telegram says wait this many seconds
 
 
 def api(method: str, http_timeout: float = 30, **params) -> dict | list:
@@ -75,14 +81,22 @@ def api(method: str, http_timeout: float = 30, **params) -> dict | list:
             body = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         try:
-            desc = json.loads(e.read()).get("description", "")
+            payload = json.loads(e.read())
         except Exception:
-            desc = ""
-        raise TelegramError(f"{method}: HTTP {e.code} {desc}", permanent=400 <= e.code < 500 and e.code != 429)
+            payload = {}
+        # 429 carries parameters.retry_after: honour it instead of guessing.
+        retry_after = (payload.get("parameters") or {}).get("retry_after")
+        raise TelegramError(f"{method}: HTTP {e.code} {payload.get('description', '')}",
+                            permanent=400 <= e.code < 500 and e.code != 429,
+                            retry_after=retry_after if e.code == 429 else None)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise TelegramError(f"{method}: {e}", permanent=False)
     if not body.get("ok"):
-        raise TelegramError(f"{method}: {body.get('description')}", permanent=True)
+        code = body.get("error_code")
+        retry_after = (body.get("parameters") or {}).get("retry_after")
+        raise TelegramError(f"{method}: {body.get('description')}",
+                            permanent=code != 429,
+                            retry_after=retry_after if code == 429 else None)
     return body["result"]
 
 
@@ -192,7 +206,7 @@ def handle_cancel(conn, chat_id: str) -> None:
     api("sendMessage", chat_id=chat_id, text=text)
 
 
-def handle_message(conn, msg: dict) -> None:
+def handle_message(conn, msg: dict, update_id: int | None = None) -> None:
     chat_id = str(msg["chat"]["id"])
     who = msg.get("from", {}).get("username") or msg.get("from", {}).get("first_name", "?")
 
@@ -239,12 +253,22 @@ def handle_message(conn, msg: dict) -> None:
         handle_cancel(conn, chat_id)
         return
     if command == "/dream":
-        event_id = dream.enqueue_dream(conn, source=SOURCE)  # summary comes back here
+        event_id = dream.enqueue_dream(conn, source=SOURCE,  # summary comes back here
+                                       telegram_update_id=update_id)
+        if event_id is None:
+            log(f"Ignored redelivered update {update_id} (/dream already queued)")
+            return
         api("sendMessage", chat_id=chat_id, text=f"Dreaming queued (event #{event_id}).")
         return
 
     event_id = db.enqueue(conn, text, source=SOURCE,
-                          meta={"chat_id": chat_id, "message_id": msg["message_id"]})
+                          meta={"chat_id": chat_id, "message_id": msg["message_id"]},
+                          telegram_update_id=update_id)
+    if event_id is None:
+        # Crash after enqueue but before the offset was saved: Telegram sent
+        # this update again, and it is already queued. Do not queue it twice.
+        log(f"Ignored redelivered update {update_id} (already queued)")
+        return
     log(f"Received from {who}: {text[:60]!r} -> event #{event_id}")
 
 
@@ -267,13 +291,23 @@ def receiver(stop: threading.Event) -> None:
             continue
 
         for upd in updates:
-            try:
-                if "message" in upd:
-                    handle_message(conn, upd["message"])
-                elif "callback_query" in upd:
-                    handle_button(conn, upd["callback_query"])
-            except Exception as e:
-                log(f"Failed to handle update {upd['update_id']}: {e}")
+            if db.telegram_update_seen(conn, upd["update_id"]):
+                # Already handled before a crash that lost the offset: the
+                # event (if any) is queued, so handling it again would
+                # duplicate the message / dream / button tap.
+                log(f"Ignored redelivered update {upd['update_id']}")
+            else:
+                try:
+                    if "message" in upd:
+                        handle_message(conn, upd["message"], upd["update_id"])
+                    elif "callback_query" in upd:
+                        handle_button(conn, upd["callback_query"])
+                except Exception as e:
+                    log(f"Failed to handle update {upd['update_id']}: {e}")
+                # Queued messages recorded themselves transactionally; this
+                # covers commands/buttons (and a poison update we gave up on,
+                # matching the offset advancing past it below).
+                db.record_telegram_update(conn, upd["update_id"])
             # Confirm the update (Telegram won't resend it) only after it's in the DB.
             offset = upd["update_id"] + 1
             save_offset(offset)
@@ -310,7 +344,12 @@ def reply_target(conn, batch_id: str | None) -> tuple[str, int | None]:
 def send_reply(conn, row) -> None:
     chat_id, reply_to = reply_target(conn, row["batch_id"])
     chunks = split_text(row["text"])
+    # Resume after the chunks that already arrived on an earlier attempt:
+    # resending them would duplicate half the reply in the person's chat.
+    # split_text is deterministic, so chunk i is the same chunk every time.
     for i, chunk in enumerate(chunks):
+        if i < row["chunks_sent"]:
+            continue
         params = {"chat_id": chat_id, "text": chunk}
         if reply_to and i == 0:
             params["reply_parameters"] = {"message_id": reply_to,
@@ -318,6 +357,9 @@ def send_reply(conn, row) -> None:
         if row["approval_id"] and i == len(chunks) - 1:
             params["reply_markup"] = buttons(row["approval_id"])
         api("sendMessage", **params)
+        # Record progress before the next chunk: a failure or crash from
+        # here on resumes at i + 1, never back at the start.
+        db.record_outbox_chunk(conn, row["id"], i + 1)
 
 
 # ---------- approvals ----------
@@ -387,11 +429,12 @@ def sender(stop: threading.Event) -> None:
                 db.mark_sent(conn, row["id"])
                 log(f"Sent outbox #{row['id']} (run {row['batch_id']})")
             except TelegramError as e:
-                if e.permanent:
-                    db.mark_outbox_failed(conn, row["id"], str(e))
-                    log(f"Outbox #{row['id']} failed: {e}")
-                else:
-                    log(f"Outbox #{row['id']} send error, will retry: {e}")
+                # Back off instead of hammering every second; a 429's
+                # retry_after wins when Telegram asks for longer. Permanent
+                # errors (and the attempt cap) give up for good.
+                status = db.fail_outbox(conn, row["id"], str(e), permanent=e.permanent,
+                                        retry_after=e.retry_after)
+                log(f"Outbox #{row['id']} send error -> {status}: {e}")
                 break  # keep order: don't send newer replies before this one
 
         # "typing..." while the worker is busy with one of our messages.
