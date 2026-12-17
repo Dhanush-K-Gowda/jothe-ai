@@ -22,8 +22,10 @@ import db
 import worker
 
 # Stands in for the kind of thing an upstream error can leak into the chat.
+# Transient on purpose: a permanent error (bad auth) now fails on the first
+# attempt with its own notice; that path is in test_retry_and_idempotency.py.
 MARKER = "sk-ant-MARKER-9f3c2"
-ERROR = f"RuntimeError: 401 invalid api key {MARKER} (/Users/dhanush/.claude/creds.json)"
+ERROR = f"RuntimeError: connection reset {MARKER} (/Users/dhanush/.claude/creds.json)"
 
 
 class FailedRunNotifyTests(unittest.TestCase):
@@ -43,7 +45,8 @@ class FailedRunNotifyTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _fail_a_run(self):
-        """Claim and run the queue until it is empty, as the worker loop would."""
+        """Claim and run the queue until it is empty, as the worker loop would,
+        fast-forwarding the retry backoff instead of sleeping through it."""
         runs = 0
         while True:
             events = db.claim_run(self.conn)
@@ -51,6 +54,7 @@ class FailedRunNotifyTests(unittest.TestCase):
                 return runs
             with contextlib.redirect_stderr(io.StringIO()):  # keep the log out of test output
                 worker.run(self.conn, events)
+            self.conn.execute("UPDATE events SET next_attempt_at = NULL")
             runs += 1
 
     def _outbox(self):
@@ -91,6 +95,7 @@ class FailedRunNotifyTests(unittest.TestCase):
         for _ in range(db.MAX_ATTEMPTS):
             with contextlib.redirect_stderr(log):
                 worker.run(self.conn, db.claim_run(self.conn))
+            self.conn.execute("UPDATE events SET next_attempt_at = NULL")
 
         self.assertIn(MARKER, log.getvalue(), "the error is still logged for debugging")
 

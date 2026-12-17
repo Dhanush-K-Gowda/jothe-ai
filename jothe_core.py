@@ -327,8 +327,11 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
     try:
         code, result, raw = _run_once(claude, prompt, model, extra, env, resume_id)
 
-        if resume_id and (code != 0 or not result or result.get("is_error")):
+        failed_text = raw if not result else (result.get("result") or "")
+        if (resume_id and (code != 0 or not result or result.get("is_error"))
+                and not is_permanent_error(failed_text)):
             # e.g. session file was deleted; fall back to a fresh, context-seeded session.
+            # Not for auth/billing: a fresh session fails identically, just slower.
             log("Resume failed, starting a new session instead")
             code, result, raw = _run_once(claude, prompt, model, extra, env, None)
     except subprocess.TimeoutExpired:
@@ -354,6 +357,26 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
             append_history(session_id, model, prompt, reply)
     return {"ok": True, "reply": reply, "session_id": session_id, "error": None,
             "structured": result.get("structured_output")}
+
+
+# Errors retrying cannot fix: bad/expired auth, no credit, a model that does
+# not exist. Retrying those just burns attempts (an opus dream included) and
+# delays telling the person, so callers fail the run at once and notify.
+# Deliberately phrases, not bare status codes: a 403 from a proxy and a 429
+# rate limit are transient, and backoff (db.fail) handles those.
+_PERMANENT_ERRORS = (
+    "invalid api key", "authentication_error", "authentication failed",
+    "oauth token has expired", "please run /login", "not logged in",
+    "credit balance is too low", "billing", "usage limit reached",
+    "invalid model", "model not found", "unknown model",
+    "permission_error",
+)
+
+
+def is_permanent_error(error: str | None) -> bool:
+    """True when the same run would fail the same way however often it retries."""
+    text = (error or "").lower()
+    return any(phrase in text for phrase in _PERMANENT_ERRORS)
 
 
 # ---------- streaming turn: batch + steering ----------
@@ -669,11 +692,13 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
                        steered_ids=steered_ids)
 
     if (not res["ok"] and resume_id and not steered
-            and res.get("failure_kind") not in ("timeout", "cancelled")):
+            and res.get("failure_kind") not in ("timeout", "cancelled")
+            and not is_permanent_error(res.get("error"))):
         # e.g. session file was deleted; retry once as a fresh, context-seeded session.
         # (Not if we already steered: those messages were consumed by the failed run.
-        # And never after a timeout/cancel: the run was stopped on purpose, and a
-        # blind retry would just hang or ignore the person again.)
+        # Never after a timeout/cancel: the run was stopped on purpose, and a blind
+        # retry would just hang or ignore the person again. And never for a
+        # permanent error like bad auth: a fresh session fails identically.)
         log(f"Resume failed ({res['error'][:120]}), starting a new session instead")
         # Same steered_ids list across both attempts: a write that failed in the
         # first attempt and a success in the retry are tracked by id, exactly.
