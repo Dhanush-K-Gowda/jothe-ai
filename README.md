@@ -191,8 +191,15 @@ Everything works the same, minus the walls between the parts.
 | `docker compose exec worker python3 commit.py` | Commit memory and history now (backup pushes within a minute). |
 | `docker compose exec worker python3 memory.py` | Check memory rules and print what's loaded every run. |
 
-On Telegram: `/status` (what's running, queued, next timer), `/cancel` (stop the
-current run), `/dream` (dream now). These are handled by the harness, not Claude.
+On Telegram: `/status` (what's running, queued, next timer, today's runs/cost),
+`/cost` / `/cost week` (tokens and estimated cost by chat/timer/dream/commit/cli,
+most expensive runs), `/cancel` (stop the current run), `/dream` (dream now).
+These are handled by the harness, not Claude.
+
+Every run (ok, error, timeout, cancelled) is recorded in the `runs` table with
+the tokens, duration, turns and tool names Claude Code reported. Cost is Claude
+Code's `total_cost_usd` estimate, not billing truth; cache tokens are reported
+separately from fresh input.
 
 Without Docker, run the same scripts with `python3` directly.
 

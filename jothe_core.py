@@ -271,6 +271,72 @@ def pick_session(model: str, cwd: str, force_new: bool) -> str | None:
     return state["session_id"]
 
 
+
+# ---------- observability: what a run cost ----------
+# Claude Code's result events already carry usage, total_cost_usd,
+# duration_ms and num_turns; until now jothe kept only the reply text and
+# threw the rest away. Every run path now returns a "usage" dict (summed
+# across steering results and resume retries) and the caller stores it in
+# db.runs. cost_usd is Claude Code's own estimate, not billing truth.
+
+def _empty_usage() -> dict:
+    return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+            "cache_creation_tokens": 0, "cost_usd": 0.0, "duration_ms": 0,
+            "num_turns": 0, "tool_calls": []}
+
+
+def _int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _float(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def usage_of(result_event: dict | None) -> dict:
+    """Token/cost numbers from one Claude Code result event (json or stream)."""
+    usage = _empty_usage()
+    if not isinstance(result_event, dict):
+        return usage
+    raw = result_event.get("usage") or {}
+    usage["input_tokens"] = _int(raw.get("input_tokens"))
+    usage["output_tokens"] = _int(raw.get("output_tokens"))
+    usage["cache_read_tokens"] = _int(raw.get("cache_read_input_tokens"))
+    usage["cache_creation_tokens"] = _int(raw.get("cache_creation_input_tokens"))
+    usage["cost_usd"] = _float(result_event.get("total_cost_usd"))
+    if not raw and isinstance(result_event.get("modelUsage"), dict):
+        # Older/partial payloads: per-model numbers are all there is.
+        for model_usage in result_event["modelUsage"].values():
+            if not isinstance(model_usage, dict):
+                continue
+            usage["input_tokens"] += _int(model_usage.get("inputTokens"))
+            usage["output_tokens"] += _int(model_usage.get("outputTokens"))
+            usage["cache_read_tokens"] += _int(model_usage.get("cacheReadInputTokens"))
+            usage["cache_creation_tokens"] += _int(model_usage.get("cacheCreationInputTokens"))
+            usage["cost_usd"] += _float(model_usage.get("costUSD"))
+    usage["duration_ms"] = _int(result_event.get("duration_ms"))
+    usage["num_turns"] = _int(result_event.get("num_turns"))
+    return usage
+
+
+def add_usage(total: dict, extra: dict | None) -> dict:
+    """Sum one usage dict into another (steering results, resume retries)."""
+    if not extra:
+        return total
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens",
+                "cache_creation_tokens", "duration_ms", "num_turns"):
+        total[key] += _int(extra.get(key))
+    total["cost_usd"] += _float(extra.get("cost_usd"))
+    total["tool_calls"].extend(extra.get("tool_calls") or [])
+    return total
+
+
 # ---------- run ----------
 
 def _run_once(claude: str, prompt: str, model: str, extra: list[str], env: dict,
@@ -324,8 +390,11 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
     cwd = os.getcwd()
 
     resume_id = pick_session(model, cwd, force_new)
+    usage = _empty_usage()
+    started = time.monotonic()
     try:
         code, result, raw = _run_once(claude, prompt, model, extra, env, resume_id)
+        add_usage(usage, usage_of(result))
 
         failed_text = raw if not result else (result.get("result") or "")
         if (resume_id and (code != 0 or not result or result.get("is_error"))
@@ -334,21 +403,27 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
             # Not for auth/billing: a fresh session fails identically, just slower.
             log("Resume failed, starting a new session instead")
             code, result, raw = _run_once(claude, prompt, model, extra, env, None)
+            add_usage(usage, usage_of(result))
     except subprocess.TimeoutExpired:
         # Stopped on purpose: do not retry as a fresh session and hang again.
+        usage["duration_ms"] = usage["duration_ms"] or int((time.monotonic() - started) * 1000)
         return {"ok": False, "reply": "", "session_id": None, "structured": None,
-                "failure_kind": "timeout",
+                "failure_kind": "timeout", "usage": usage,
                 "error": f"claude run timed out after {run_timeout_secs():g}s and was stopped"}
+    if not usage["duration_ms"]:
+        usage["duration_ms"] = int((time.monotonic() - started) * 1000)
 
     if not result:
         # Not JSON (auth error etc.) - pass on whatever claude printed.
         return {"ok": False, "reply": "", "session_id": None, "structured": None,
+                "usage": usage,
                 "error": raw.strip() or f"claude exited with code {code}"}
 
     reply = result.get("result", "")
     if code != 0 or result.get("is_error"):
         return {"ok": False, "reply": reply, "session_id": result.get("session_id"),
-                "structured": None, "error": reply or f"claude exited with code {code}"}
+                "structured": None, "usage": usage,
+                "error": reply or f"claude exited with code {code}"}
 
     session_id = result.get("session_id")
     if session_id:
@@ -356,7 +431,7 @@ def ask(prompt: str, model: str = DEFAULT_MODEL, extra: list[str] | None = None,
         if record_history:
             append_history(session_id, model, prompt, reply)
     return {"ok": True, "reply": reply, "session_id": session_id, "error": None,
-            "structured": result.get("structured_output")}
+            "usage": usage, "structured": result.get("structured_output")}
 
 
 # Errors retrying cannot fix: bad/expired auth, no credit, a model that does
@@ -549,6 +624,8 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
     error = None
     stop_reason = None  # "timeout" | "cancelled"
     stdin_open = True
+    usage = _empty_usage()
+    started = time.monotonic()
 
     def write_stdin(text: str) -> bool:
         """False when claude has already gone: stop steering, read its error."""
@@ -604,7 +681,15 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
                 continue
 
             session_id = ev.get("session_id") or session_id
+            if ev.get("type") == "assistant":
+                # Tool names only, never arguments: enough to see what a run
+                # did, without storing prompts/paths/secrets a second time.
+                content = (ev.get("message") or {}).get("content") or []
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        usage["tool_calls"].append(str(block.get("name") or "?"))
             if ev.get("type") == "result":
+                add_usage(usage, usage_of(ev))
                 if ev.get("is_error"):
                     error = ev.get("result") or ev.get("subtype") or "claude reported an error"
                 elif ev.get("result"):
@@ -636,22 +721,28 @@ def _stream_once(claude: str, prompt: str, model: str, env: dict, resume_id: str
             code = _stop_proc(proc)
             stop_reason = stop_reason or "timeout"
 
+    if not usage["duration_ms"]:
+        # Stopped/errored runs may never emit a result event; wall time is
+        # still worth recording (tokens/cost stay 0 = unknown, not free).
+        usage["duration_ms"] = int((time.monotonic() - started) * 1000)
     if results and not error:
         # A reply was already produced (even if we then had to stop the process
         # hanging on after it): deliver it rather than retrying its tool calls.
         return {"ok": True, "reply": "\n\n".join(results), "session_id": session_id,
-                "error": None}
+                "error": None, "usage": usage}
     if stop_reason == "timeout":
         return {"ok": False, "reply": "", "session_id": session_id,
-                "failure_kind": "timeout",
+                "failure_kind": "timeout", "usage": usage,
                 "error": f"claude run timed out after {timeout_secs:g}s and was stopped"}
     if stop_reason == "cancelled":
-        return {"ok": False, "reply": "", "session_id": session_id,
+        return {"ok": False, "reply": "", "session_id": session_id, "usage": usage,
                 "failure_kind": "cancelled", "error": "claude run cancelled by the user"}
     if error or not results:
         error = error or "".join(err_lines).strip() or f"claude exited with code {code}"
-        return {"ok": False, "reply": "", "session_id": session_id, "error": error}
-    return {"ok": True, "reply": "\n\n".join(results), "session_id": session_id, "error": None}
+        return {"ok": False, "reply": "", "session_id": session_id, "error": error,
+                "usage": usage}
+    return {"ok": True, "reply": "\n\n".join(results), "session_id": session_id,
+            "error": None, "usage": usage}
 
 
 def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT_MODEL,
@@ -699,12 +790,16 @@ def run_turn(messages: list[str], more_messages=lambda: [], model: str = DEFAULT
         # Never after a timeout/cancel: the run was stopped on purpose, and a blind
         # retry would just hang or ignore the person again. And never for a
         # permanent error like bad auth: a fresh session fails identically.)
+        first_usage = res.get("usage")
         log(f"Resume failed ({res['error'][:120]}), starting a new session instead")
         # Same steered_ids list across both attempts: a write that failed in the
         # first attempt and a success in the retry are tracked by id, exactly.
         res = _stream_once(claude, prompt, model, env, None, more_messages, steered, extra,
                            timeout_secs=timeout_secs, should_cancel=should_cancel,
                            steered_ids=steered_ids)
+        # Both attempts burned tokens; the run's cost is their sum.
+        retry_usage = res.get("usage")
+        res["usage"] = add_usage(add_usage(_empty_usage(), first_usage), retry_usage)
 
     res["steered"] = steered
     res["steered_ids"] = steered_ids

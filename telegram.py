@@ -9,7 +9,7 @@ Jothe Telegram bridge: the telegram source AND the telegram sender, in one proce
 - Receiver: long-polls getUpdates and enqueues messages from YOUR chat only. Photos and
   documents are downloaded to data/uploads/<date>/ and the message carries their path.
   Taps on [Approve]/[Deny] (callback_query) decide the matching approvals row.
-- /status and /cancel are answered here, by the harness, never by Claude: they
+- /status, /cost and /cancel are answered here, by the harness, never by Claude: they
   must work exactly when Claude is stuck. /cancel writes a flag in the DB
   (db.controls) that the worker polls while a run is going.
 - Sender: every second, sends pending telegram outbox rows (as a reply to your last
@@ -187,10 +187,47 @@ def format_status(conn) -> str:
         lines.append(f"Next timer: #{timer['id']} · {when} · {prompt}")
     else:
         lines.append("Next timer: none")
+    today = snap["today"]
+    if today["runs"]:
+        lines.append(
+            f"Today: {today['runs']} run(s) · "
+            f"{today['input_tokens'] + today['output_tokens']:,} tokens "
+            f"(+{today['cache_read_tokens']:,} cache read) · "
+            f"~${today['cost_usd']:.2f} est. · "
+            f"median {today['median_duration_ms'] / 1000:.0f}s · "
+            f"{today['failures']} failed")
     if snap["outbox_waiting"]:
         lines.append(f"Replies waiting to send: {snap['outbox_waiting']}")
     if snap["approvals_waiting"]:
         lines.append(f"Approvals waiting for your tap: {snap['approvals_waiting']}")
+    return "\n".join(lines)
+
+
+def format_cost(conn, period: str = "day") -> str:
+    """The /cost reply: totals by source + priciest runs. Cost is Claude
+    Code's estimate (total_cost_usd), not billing truth; cache tokens are
+    reported apart from fresh input, or the numbers mislead."""
+    summary = db.cost_summary(conn, period)
+    label = "Today" if period == "day" else "Last 7 days"
+    if not summary["runs"]:
+        return f"{label}: no runs recorded yet."
+    lines = [f"{label}: {summary['runs']} run(s) · ~${summary['cost_usd']:.2f} est. · "
+             f"{summary['failures']} failed",
+             f"Tokens: {summary['input_tokens']:,} in · "
+             f"{summary['output_tokens']:,} out · "
+             f"{summary['cache_read_tokens']:,} cache read · "
+             f"{summary['cache_creation_tokens']:,} cache write",
+             f"Median run: {summary['median_duration_ms'] / 1000:.0f}s"]
+    for source, sub in sorted(summary["by_source"].items(),
+                              key=lambda kv: -kv[1]["cost_usd"]):
+        lines.append(f"  {source}: {sub['runs']} run(s) · ~${sub['cost_usd']:.2f}")
+    lines.append("Most expensive:")
+    for run in summary["top"]:
+        when = db.to_local(run["finished_at"]).strftime("%a %H:%M")
+        lines.append(f"  {when} · {run['source']} · {run['model'] or '?'} · "
+                     f"~${run['cost_usd']:.2f} · {run['duration_ms'] / 1000:.0f}s · "
+                     f"{run['outcome']}")
+    lines.append("(Cost is Claude Code's estimate, not your bill.)")
     return "\n".join(lines)
 
 
@@ -244,10 +281,15 @@ def handle_message(conn, msg: dict, update_id: int | None = None) -> None:
     if command == "/start":
         api("sendMessage", chat_id=chat_id,
             text="Jothe is here. Send me anything. "
-                 "(/status shows what's running, /cancel stops it.)")
+                 "(/status shows what's running, /cost what it cost, "
+                 "/cancel stops it.)")
         return
     if command == "/status":
         api("sendMessage", chat_id=chat_id, text=format_status(conn))
+        return
+    if command == "/cost":
+        period = "week" if text.strip().lower().endswith("week") else "day"
+        api("sendMessage", chat_id=chat_id, text=format_cost(conn, period))
         return
     if command == "/cancel":
         handle_cancel(conn, chat_id)

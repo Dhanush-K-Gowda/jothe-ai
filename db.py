@@ -27,6 +27,11 @@ timers lifecycle:
     active -> done (once, after firing) | cancelled
     active -> active (cron, next_fire_at moves forward)
 
+runs: one row per claude run (chat, timer, dream, commit, cli) with the
+tokens/cost/latency Claude Code reported, so /status and /cost can answer
+"what did today cost, and which runs were expensive?" Cost is Claude Code's
+estimate, not billing truth; cache tokens are kept apart from fresh input.
+
 controls: one row per harness command aimed at a running batch (today: /cancel
 from Telegram). Telegram and the worker are separate processes, so the flag
 lives here and the worker polls it while a run is going.
@@ -38,6 +43,7 @@ import json
 import os
 import random
 import sqlite3
+import statistics
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -149,6 +155,32 @@ CREATE TABLE IF NOT EXISTS telegram_updates (
     update_id INTEGER PRIMARY KEY,
     seen_at   TEXT NOT NULL DEFAULT (datetime('now'))   -- UTC
 );
+
+-- Observability: what each run cost. Written by whoever ran claude (worker,
+-- dream, commit, CLI), for ok/error/timeout/cancelled alike: a stopped run
+-- still burned time, and its tokens are 0 = unknown, not free.
+CREATE TABLE IF NOT EXISTS runs (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id              TEXT,                    -- events.batch_id; NULL for CLI
+    source                TEXT    NOT NULL,        -- chat | timer | dream | commit | cli
+    model                 TEXT,
+    started_at            TEXT    NOT NULL,        -- UTC
+    finished_at           TEXT    NOT NULL,        -- UTC
+    duration_ms           INTEGER NOT NULL DEFAULT 0,
+    num_turns             INTEGER NOT NULL DEFAULT 0,
+    input_tokens          INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd              REAL    NOT NULL DEFAULT 0,  -- Claude Code estimate
+    outcome               TEXT    NOT NULL
+                          CHECK (outcome IN ('ok', 'error', 'timeout', 'cancelled')),
+    failure_kind          TEXT,
+    session_id            TEXT,
+    steered               INTEGER NOT NULL DEFAULT 0,  -- messages injected mid-run
+    tool_calls            TEXT    NOT NULL DEFAULT '[]'  -- JSON names only, no args
+);
+CREATE INDEX IF NOT EXISTS idx_runs_finished ON runs (finished_at);
 """
 
 
@@ -637,11 +669,81 @@ def status_snapshot(conn: sqlite3.Connection) -> dict:
         # The person's next timer, not Jothe's own: system timers ('/dream',
         # '/commit', see is_system) are excluded, or the hourly /commit would
         # almost always be what /status reports instead of their reminder.
+        "today": cost_summary(conn, "day"),
         "next_timer": conn.execute(
             "SELECT * FROM timers WHERE status = 'active' "
             "AND substr(prompt, 1, 1) <> '/' "
             "ORDER BY next_fire_at, id LIMIT 1").fetchone(),
     }
+
+
+
+# ---------- runs (observability) ----------
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime(TIME_FMT)
+
+
+def record_run(conn: sqlite3.Connection, *, source: str, model: str | None,
+               outcome: str, usage: dict | None = None, batch_id: str | None = None,
+               failure_kind: str | None = None, session_id: str | None = None,
+               steered: int = 0, started_at: str | None = None,
+               finished_at: str | None = None) -> int:
+    """Store one finished run's numbers. Callers wrap this so a recording
+    failure never breaks the run it describes."""
+    usage = usage or {}
+    finished_at = finished_at or _utc_now()
+    return conn.execute(
+        "INSERT INTO runs (batch_id, source, model, started_at, finished_at, "
+        "duration_ms, num_turns, input_tokens, output_tokens, cache_read_tokens, "
+        "cache_creation_tokens, cost_usd, outcome, failure_kind, session_id, "
+        "steered, tool_calls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (batch_id, source, model, started_at or finished_at, finished_at,
+         int(usage.get("duration_ms") or 0), int(usage.get("num_turns") or 0),
+         int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0),
+         int(usage.get("cache_read_tokens") or 0),
+         int(usage.get("cache_creation_tokens") or 0),
+         float(usage.get("cost_usd") or 0), outcome, failure_kind, session_id,
+         steered, json.dumps(list(usage.get("tool_calls") or []))),
+    ).lastrowid
+
+
+def _period_start_utc(period: str) -> str:
+    """Local midnight today ('day') or 6 days ago ('week'), as a UTC string:
+    "today" means the person's today, not UTC's."""
+    local_midnight = datetime.now().astimezone().replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    if period == "week":
+        local_midnight -= timedelta(days=6)
+    return local_midnight.astimezone(timezone.utc).strftime(TIME_FMT)
+
+
+def cost_summary(conn: sqlite3.Connection, period: str = "day") -> dict:
+    """Runs/tokens/cost since local midnight (or the last 7 local days),
+    total + by source + the most expensive runs. Cache tokens separate."""
+    since = _period_start_utc(period)
+    rows = conn.execute("SELECT * FROM runs WHERE finished_at >= ? ORDER BY id",
+                        (since,)).fetchall()
+
+    def totals(subset) -> dict:
+        durations = sorted(r["duration_ms"] for r in subset if r["duration_ms"])
+        return {
+            "runs": len(subset),
+            "failures": sum(1 for r in subset if r["outcome"] != "ok"),
+            "input_tokens": sum(r["input_tokens"] for r in subset),
+            "output_tokens": sum(r["output_tokens"] for r in subset),
+            "cache_read_tokens": sum(r["cache_read_tokens"] for r in subset),
+            "cache_creation_tokens": sum(r["cache_creation_tokens"] for r in subset),
+            "cost_usd": sum(r["cost_usd"] for r in subset),
+            "median_duration_ms": int(statistics.median(durations)) if durations else 0,
+        }
+
+    by_source = {}
+    for source in sorted({r["source"] for r in rows}):
+        by_source[source] = totals([r for r in rows if r["source"] == source])
+    top = sorted(rows, key=lambda r: r["cost_usd"], reverse=True)[:5]
+    return {"period": period, "since": since, **totals(rows),
+            "by_source": by_source, "top": top}
 
 
 # ---------- timers ----------

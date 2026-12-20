@@ -49,6 +49,19 @@ def main() -> int:
 
     result = ask(get_prompt(args), model=args.model, extra=extra,
                  force_new=args.new, home=args.home)
+    try:  # observability: CLI runs count toward /cost too; never fatal
+        import db
+        conn = db.connect()
+        db.record_run(conn, source="cli", model=args.model,
+                      outcome=("ok" if result["ok"] else
+                               result.get("failure_kind") if result.get("failure_kind")
+                               in ("timeout", "cancelled") else "error"),
+                      failure_kind=result.get("failure_kind"),
+                      session_id=result.get("session_id"),
+                      usage=result.get("usage"))
+        conn.close()
+    except Exception:
+        pass
     if result["ok"]:
         print(result["reply"])
         return 0
