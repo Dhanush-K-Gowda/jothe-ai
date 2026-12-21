@@ -34,6 +34,7 @@ Only run ONE worker for now (see db.reset_stuck).
 
 import signal
 import time
+from datetime import datetime, timezone
 
 import commit
 import db
@@ -94,6 +95,7 @@ def run(conn, events) -> None:
             return [(e["id"], e["message"]) for e in new]
 
         started = time.monotonic()
+        started_at = datetime.now(timezone.utc).strftime(db.TIME_FMT)
         try:
             result = run_turn([e["message"] for e in events], more_messages, model=model,
                               batch_id=batch_id, should_cancel=should_cancel)
@@ -102,6 +104,22 @@ def run(conn, events) -> None:
             # released below: nothing is lost, though one that did land may be
             # processed again when the batch retries.
             result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+        # Observability: one runs row per run, whatever the outcome. Guarded:
+        # recording must never break the run it describes.
+        try:
+            db.record_run(
+                conn, batch_id=batch_id, source=events[0]["kind"], model=model,
+                started_at=started_at,
+                outcome=("ok" if result["ok"] else
+                         result.get("failure_kind") if result.get("failure_kind")
+                         in ("timeout", "cancelled") else "error"),
+                failure_kind=result.get("failure_kind"),
+                session_id=result.get("session_id"),
+                steered=len(result.get("steered_ids") or []),
+                usage=result.get("usage"))
+        except Exception as e:
+            log(f"Run {batch_id}: recording usage failed: {type(e).__name__}: {e}")
 
         steered_ids = set(result.get("steered_ids") or [])
         unwritten = [i for i in claimed_steering if i not in steered_ids]

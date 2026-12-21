@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 import db
 import memory
-from jothe_core import DATA_DIR, log, run_task
+from jothe_core import DATA_DIR, add_usage, log, run_task
 
 DREAM_CRON = "0 3 * * *"          # every night at 03:00 local; missed (asleep) -> runs on wake
 DREAM_MODEL = "opus"              # deciding what's worth remembering is the careful part
@@ -58,17 +58,32 @@ def run(conn, event, should_cancel=None) -> None:
     except Exception as e:
         result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
     memory.check()  # the index rule holds even if the dream forgot a line
+    # Recorded after any cleanup run below merges its usage in (ok path);
+    # error/timeout/cancel record here, before the branches return via fail.
+    def _record(res):
+        try:
+            db.record_run(conn, batch_id=batch_id, source="dream",
+                          model=event["model"] or DREAM_MODEL, started_at=started,
+                          outcome=("ok" if res["ok"] else
+                                   res.get("failure_kind") if res.get("failure_kind")
+                                   in ("timeout", "cancelled") else "error"),
+                          failure_kind=res.get("failure_kind"),
+                          session_id=res.get("session_id"), usage=res.get("usage"))
+        except Exception as e:
+            log(f"Dream {batch_id}: recording usage failed: {type(e).__name__}: {e}")
 
     if result["ok"]:
         result = _cleanup_if_oversized(result, batch_id, event["model"] or DREAM_MODEL,
                                        should_cancel=should_cancel)
         # Only after a dream that finished: a failed dream retries the same window.
         # The START time, so anything handled during the dream is reviewed next time.
+        _record(result)
         with open(LAST_DREAM, "w") as f:
             f.write(started)
         db.complete_run(conn, [event["id"]], batch_id, result["reply"], result["session_id"])
         log(f"Dream {batch_id} done: {result['reply'][:200]!r}")
     elif result.get("failure_kind") in ("timeout", "cancelled"):
+        _record(result)
         # Stopped on purpose: no immediate retries (each is an opus run), and
         # last-dream is untouched, so the next dream reviews the same window.
         db.finish_failed(conn, [event["id"]], result["error"])
@@ -80,6 +95,7 @@ def run(conn, event, should_cancel=None) -> None:
             db.add_outbox(conn, event["source"], note, batch_id)
         log(f"Dream {batch_id} {result['failure_kind']}: {result['error'][:200]}")
     else:
+        _record(result)
         # db.fail backs off before a retry, and fails a permanent error (bad
         # auth...) at once instead of burning opus runs on it. Either way the
         # window is untouched: the next dream reviews the same span.
@@ -116,6 +132,9 @@ def _cleanup_if_oversized(result: dict, batch_id: str, model: str,
         model=model, batch_id=batch_id, resume_id=result["session_id"],
         should_cancel=should_cancel)
     memory.check()
+    # The cleanup is part of this dream's cost, ok or not.
+    if result.get("usage") is not None:
+        add_usage(result["usage"], cleanup.get("usage"))
     if cleanup["ok"]:
         result["reply"] += "\n\nCleanup: " + cleanup["reply"]
     still = memory.oversized()

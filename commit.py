@@ -47,7 +47,7 @@ def ensure_schedule(conn) -> None:
         log(f"Created hourly memory commit schedule #{tid} ({COMMIT_CRON})")
 
 
-def _message(diff: str, batch_id: str | None, model: str) -> str:
+def _message(diff: str, batch_id: str | None, model: str) -> tuple[str, dict | None]:
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n…[diff trimmed]"
     try:
@@ -60,20 +60,21 @@ def _message(diff: str, batch_id: str | None, model: str) -> str:
         files = memory.git("diff", "--cached", "--name-only").split()
         text = f"Update memory ({len(files)} file{'s' * (len(files) != 1)})\n\n" + \
                "\n".join(f"- {f}" for f in files)
-    return text
+    return text, res.get("usage")
 
 
-def commit(batch_id: str | None = None, model: str = COMMIT_MODEL) -> str:
-    """Commit pending memory changes. Returns a one-line result."""
+def commit(batch_id: str | None = None, model: str = COMMIT_MODEL) -> tuple[str, dict | None]:
+    """Commit pending memory changes. Returns (one-line result, run usage or
+    None when no claude run happened)."""
     memory.ensure()
     diff = memory.pending_diff()          # stages everything
     if not diff.strip():
-        return "Nothing to commit."
-    msg = _message(diff, batch_id, model)
+        return "Nothing to commit.", None
+    msg, usage = _message(diff, batch_id, model)
     subprocess.run(["git", "-C", memory.MEMORY_DIR, "commit", "-q", "-F", "-"],
                    input=msg, text=True, check=True)
     sha = memory.git("rev-parse", "--short", "HEAD").strip()
-    return f"Committed {sha}: {msg.splitlines()[0]}"
+    return f"Committed {sha}: {msg.splitlines()[0]}", usage
 
 
 def commit_history() -> str:
@@ -93,11 +94,19 @@ def commit_history() -> str:
 def run(conn, event) -> None:
     """Worker calls this for an event with kind='commit'."""
     try:
-        result = commit(event["batch_id"], event["model"] or COMMIT_MODEL) + " " + commit_history()
+        text, usage = commit(event["batch_id"], event["model"] or COMMIT_MODEL)
+        result = text + " " + commit_history()
     except Exception as e:
         status = db.fail(conn, event["id"], f"{type(e).__name__}: {e}")
         log(f"Memory commit failed -> {status}: {e}")
         return
+    if usage is not None:  # a claude run happened; record what it cost
+        try:
+            db.record_run(conn, batch_id=event["batch_id"], source="commit",
+                          model=event["model"] or COMMIT_MODEL, outcome="ok",
+                          usage=usage)
+        except Exception as e:
+            log(f"Commit: recording usage failed: {type(e).__name__}: {e}")
     db.complete_run(conn, [event["id"]], event["batch_id"], result, None)
     log(f"Memory: {result}")
 
