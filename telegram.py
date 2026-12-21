@@ -189,13 +189,7 @@ def format_status(conn) -> str:
         lines.append("Next timer: none")
     today = snap["today"]
     if today["runs"]:
-        lines.append(
-            f"Today: {today['runs']} run(s) · "
-            f"{today['input_tokens'] + today['output_tokens']:,} tokens "
-            f"(+{today['cache_read_tokens']:,} cache read) · "
-            f"~${today['cost_usd']:.2f} est. · "
-            f"median {today['median_duration_ms'] / 1000:.0f}s · "
-            f"{today['failures']} failed")
+        lines.append(f"Today: {_runs(today['runs'])} · ~${today['cost_usd']:.2f}")
     if snap["outbox_waiting"]:
         lines.append(f"Replies waiting to send: {snap['outbox_waiting']}")
     if snap["approvals_waiting"]:
@@ -203,31 +197,46 @@ def format_status(conn) -> str:
     return "\n".join(lines)
 
 
+def _runs(n: int) -> str:
+    return f"{n} run{'s' * (n != 1)}"
+
+
+def _short(n: int) -> str:
+    """12,345 -> 12k; 1,234,567 -> 1.2M. Telegram replies are read on a phone."""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n // 1_000}k"
+    return str(n)
+
+
 def format_cost(conn, period: str = "day") -> str:
-    """The /cost reply: totals by source + priciest runs. Cost is Claude
-    Code's estimate (total_cost_usd), not billing truth; cache tokens are
-    reported apart from fresh input, or the numbers mislead."""
-    summary = db.cost_summary(conn, period)
-    label = "Today" if period == "day" else "Last 7 days"
-    if not summary["runs"]:
+    """The /cost reply, kept to a few lines. Cost is Claude Code's estimate
+    (total_cost_usd), hence the ~; cache tokens stay apart from fresh
+    tokens, or the numbers mislead."""
+    s = db.cost_summary(conn, period)
+    label = "Today" if period == "day" else "7 days"
+    if not s["runs"]:
         return f"{label}: no runs recorded yet."
-    lines = [f"{label}: {summary['runs']} run(s) · ~${summary['cost_usd']:.2f} est. · "
-             f"{summary['failures']} failed",
-             f"Tokens: {summary['input_tokens']:,} in · "
-             f"{summary['output_tokens']:,} out · "
-             f"{summary['cache_read_tokens']:,} cache read · "
-             f"{summary['cache_creation_tokens']:,} cache write",
-             f"Median run: {summary['median_duration_ms'] / 1000:.0f}s"]
-    for source, sub in sorted(summary["by_source"].items(),
-                              key=lambda kv: -kv[1]["cost_usd"]):
-        lines.append(f"  {source}: {sub['runs']} run(s) · ~${sub['cost_usd']:.2f}")
-    lines.append("Most expensive:")
-    for run in summary["top"]:
-        when = db.to_local(run["finished_at"]).strftime("%a %H:%M")
-        lines.append(f"  {when} · {run['source']} · {run['model'] or '?'} · "
-                     f"~${run['cost_usd']:.2f} · {run['duration_ms'] / 1000:.0f}s · "
-                     f"{run['outcome']}")
-    lines.append("(Cost is Claude Code's estimate, not your bill.)")
+    head = [label, f"~${s['cost_usd']:.2f}", _runs(s["runs"])]
+    if s["failures"]:
+        head.append(f"{s['failures']} failed")
+    if s["cancelled"]:
+        head.append(f"{s['cancelled']} cancelled")
+    lines = [" · ".join(head)]
+    if len(s["by_source"]) > 1:
+        lines.append(" | ".join(
+            f"{src} {sub['runs']} · ${sub['cost_usd']:.2f}"
+            for src, sub in sorted(s["by_source"].items(),
+                                   key=lambda kv: -kv[1]["cost_usd"])))
+    fresh = s["input_tokens"] + s["output_tokens"]
+    cache = s["cache_read_tokens"] + s["cache_creation_tokens"]
+    lines.append(f"Tokens {_short(fresh)} · cache {_short(cache)}")
+    top = [f"{db.to_local(r['finished_at']).strftime('%H:%M' if period == 'day' else '%a %H:%M')}"
+           f" {r['source']} ${r['cost_usd']:.2f}"
+           for r in s["top"][:2] if r["cost_usd"] > 0]
+    if top:
+        lines.append("Top: " + " · ".join(top))
     return "\n".join(lines)
 
 

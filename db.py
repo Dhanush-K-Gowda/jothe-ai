@@ -729,7 +729,9 @@ def cost_summary(conn: sqlite3.Connection, period: str = "day") -> dict:
         durations = sorted(r["duration_ms"] for r in subset if r["duration_ms"])
         return {
             "runs": len(subset),
-            "failures": sum(1 for r in subset if r["outcome"] != "ok"),
+            "failures": sum(1 for r in subset
+                            if r["outcome"] not in ("ok", "cancelled")),
+            "cancelled": sum(1 for r in subset if r["outcome"] == "cancelled"),
             "input_tokens": sum(r["input_tokens"] for r in subset),
             "output_tokens": sum(r["output_tokens"] for r in subset),
             "cache_read_tokens": sum(r["cache_read_tokens"] for r in subset),

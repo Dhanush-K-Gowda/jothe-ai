@@ -293,22 +293,44 @@ class TelegramCostTests(_DbTest):
     def test_cost_command_and_status_today_line(self):
         self._record(source="chat", cost=0.05)
         self._record(source="dream", cost=0.40, model="opus")
+        self._record(source="chat", cost=0.0, outcome="cancelled")
         self._say("/cost")
         text = self.sent[-1][1]["text"]
-        self.assertIn("~$0.45", text)
-        self.assertIn("dream: 1 run(s)", text)
-        self.assertIn("cache read", text)
-        self.assertIn("estimate, not your bill", text)
+        lines = text.splitlines()
+        # Header: total, runs, and cancelled shown apart from failed.
+        self.assertEqual(lines[0], "Today · ~$0.45 · 3 runs · 1 cancelled")
+        self.assertNotIn("failed", text)
+        # Two sources -> one by-source line, priciest first.
+        self.assertEqual(lines[1], "dream 1 · $0.40 | chat 2 · $0.05")
+        # Fresh tokens (3 x 120) and cache (3 x 950 -> 2k) kept apart.
+        self.assertEqual(lines[2], "Tokens 360 · cache 2k")
+        # Top: the two priciest runs, $0 runs left out.
+        self.assertTrue(lines[3].startswith("Top: "))
+        self.assertIn("dream $0.40", lines[3])
+        self.assertIn("chat $0.05", lines[3])
+        self.assertEqual(len(lines), 4)
         # Answered by the harness: nothing queued for Claude.
         self.assertEqual(self.conn.execute(
             "SELECT COUNT(*) FROM events").fetchone()[0], 0)
 
         self._say("/cost week")
-        self.assertIn("Last 7 days", self.sent[-1][1]["text"])
+        self.assertTrue(self.sent[-1][1]["text"].startswith("7 days · ~$0.45"))
 
         self._say("/status")
-        self.assertIn("Today: 2 run(s)", self.sent[-1][1]["text"])
-        self.assertIn("~$0.45", self.sent[-1][1]["text"])
+        self.assertIn("Today: 3 runs · ~$0.45", self.sent[-1][1]["text"])
+
+    def test_cost_single_source_and_failed(self):
+        self._record(source="chat", cost=0.05)
+        self._record(source="chat", cost=0.0, outcome="timeout")
+        self._say("/cost")
+        lines = self.sent[-1][1]["text"].splitlines()
+        self.assertEqual(lines[0], "Today · ~$0.05 · 2 runs · 1 failed")
+        # One source: no by-source line.
+        self.assertTrue(lines[1].startswith("Tokens "))
+
+    def test_short_numbers(self):
+        self.assertEqual([telegram._short(n) for n in (0, 999, 1000, 81609, 1_234_567)],
+                         ["0", "999", "1k", "81k", "1.2M"])
 
     def test_cost_with_no_runs(self):
         self._say("/cost")
