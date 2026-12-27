@@ -601,6 +601,13 @@ everything else (see *Permissions and approvals*). To stop being asked about web
 | Telegram message ignored | Your chat id isn't `TELEGRAM_ALLOWED_CHAT_ID`; the log prints the right one. |
 | `'claude' was not found` after install (no Docker) | Add `~/.local/bin` to `PATH`. |
 
+## Design choices
+
+- **SQLite + single worker (`BEGIN IMMEDIATE`) instead of Redis/Celery:** one user, one conversation, zero external broker dependencies; events are marked `done` and the `outbox` reply is written in one transaction so crashes cannot drop or duplicate replies.
+- **Plain markdown + grep instead of a vector DB:** memory stays readable, diffable, and version-controlled in git with hourly commits; nightly dreaming consolidates and prunes notes so index + grep remains fast and deterministic.
+- **Isolated containers over a Unix socket instead of one process:** `runner` holds only the Claude login (no DB, no Telegram token), `worker` has no internet access (`internal: true`), `telegram` holds only the bot token, and `backup` holds only a token scoped to the two backup repos.
+- **Harness-owned control plane (`/cancel`, `/status`, `/cost`, deadlines):** run deadlines, retry backoff, and idempotent outbox delivery live outside Claude so the assistant stays controllable even when a run hangs.
+
 ## Limits
 
 - No semantic search: an index plus grep works while memory is small, and the size limits keep it small.
@@ -617,3 +624,7 @@ everything else (see *Permissions and approvals*). To stop being asked about web
 - The *Build Self-Improving Always-On Agents* talk, and
   [neural-agent](https://github.com/avbiswas/neural-agent), whose dreaming skill, memory
   layout and guided setup (`./setup`, terminal or web, checked as you go) Jothe adapts.
+
+## License
+
+[MIT](LICENSE)
